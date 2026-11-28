@@ -1,0 +1,52 @@
+# ContextKB v1.0
+
+En modulär, deterministisk lokal kontextdatabas, kunskapsbas och lägesmotor byggd för att:
+
+1. Fånga din **stream of consciousness** (Windows aktivt fönster, Chrome/Canary-extension, Git-arbetsytor, CLI/HTTP-intag) bakom en strikt, UI-styrbar `CapturePolicy` (t.ex. blockera Chrome Canary Inkognito innan lagring).
+2. Förädla rå aktivitet till en **växande kunskapsbas** (SQLite + WAL + FTS5 + kunskapsgraf + PageRank + rullande lokala minnesfiler) styrd av en explicit, förklaringsbar 6-dimensions **Användbarhetspoäng** (`EPHEMERAL -> ACTIVE -> CANONICAL -> EVERGREEN`).
+3. Upptäcka och stänga **kommunikationsskuld** (10–15 %-lästäckningsregeln, dolda README-referenser och saknade utfalls-DoD) via en deterministisk revisor (`PASS / WARN / BLOCK`) och självbärande `HandoffContract`.
+4. På sekunder montera förutsägbara, tokenbudgeterade **användningssätt (Modes)** via kod eller JSON.
+
+## Snabbstart
+
+```bash
+# 1. Installera (kräver bara Python 3.10+ och pydantic>=2.0)
+pip install -e .
+
+# 2. Initiera lokal databas (~/.context_kb)
+python -m context_kb init
+
+# 3. Starta lokal bevakning + HTTP-brygga (127.0.0.1:8765) för Chrome-extensionen
+python -m context_kb watch --git-root D:\repos
+
+# 4. Ställ en snabbfråga mot presens-kontexten (redo att pipa in i Claude/Gemini CLI)
+python -m context_kb ask "Vad kan univer användas till?" --mode present_quick_ask
+
+# 5. Granska en agentplan/README innan kodagenten får köra
+python -m context_kb audit-handoff architecture_plan.md --workspace context_studio
+
+# 6. Styr policy live (t.ex. slå på/av Chrome Canary Inkognito eller rensa retroaktivt)
+python -m context_kb policy list
+python -m context_kb policy toggle rule_chrome_canary_incognito --enable
+python -m context_kb policy purge
+
+# 7. Kör hela den automatiserade testsviten
+python -m unittest discover -s tests -v
+```
+
+## Modulöversikt
+
+- `context_kb/config.py` — Typad `CTXKB_*`-konfiguration + singleton.
+- `context_kb/models.py` — Pydantic v2-datamodeller för alla flöden.
+- `context_kb/contracts.py` — `@runtime_checkable` `Protocol`-kontrakt + `check_compliance()`.
+- `context_kb/policy.py` — Deterministisk inkluderings-/exkluderingsmotor + sekretessmaskering.
+- `context_kb/usefulness.py` — 6-dimensionell `UsefulnessScorer`, PageRank och `explain()`.
+- `context_kb/memory_files.py` — Rullande `present_context.md`, `evergreen_kb.md` och tokenbegränsade JSONL-shards.
+- `context_kb/store.py` — SQLite (WAL + FTS5 + grafkanter + comm-debt + policy-state).
+- `context_kb/comm_debt.py` — Systematisk revisor för 10–15 %-regeln, implicita antaganden och utfalls-DoD.
+- `context_kb/pipeline.py` — 6-stegs feltolerant pipeline (inkl. alt-tab-deduplicering).
+- `context_kb/modes.py` — 4 komponerbara block + 6 standardlägen + deklarativ JSON-laddare.
+- `context_kb/collectors.py` — Windows Win32 `ctypes`-fönsterföljare + Git-arbetsytabevakare.
+- `context_kb/server.py` — Lokal HTTP JSON-server (`127.0.0.1:8765`) för Chrome-extension & framtida UI.
+- `context_kb/cli.py` — Komplett CLI (`ctxkb` / `python -m context_kb`).
+- `browser_bridge/` — Färdig Chrome/Chrome Canary MV3-extension med exakt `tab.incognito`-flagga.

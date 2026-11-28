@@ -1,0 +1,25 @@
+{
+  "modes": [
+    {
+      "name": "seo_dod_brief",
+      "description": "Snabbmonterat läge som översätter SEO-domänkunskap till en skarp, verifierbar brief för kodagenten.",
+      "token_budget": 1400,
+      "directives": [
+        "ANTI-SYKOFANTI: Svara rakt, sakligt och kritiskt prövande.",
+        "Uttryck alltid acceptanskriterier i mätbara SEO- och användarutfall (t.ex. SERP-struktur, entiteter, svarstid, exportformat) — aldrig vaga kodönskemål."
+      ],
+      "blocks": [
+        { "type": "present_window", "minutes": 20, "priority": 10 },
+        { "type": "communication_debt", "limit": 4, "priority": 15 },
+        {
+          "type": "relevant_knowledge",
+          "limit": 5,
+          "min_usefulness": 0.25,
+          "node_types": ["domain_goal", "decision", "project", "repository"],
+          "title": "Relevanta SEO-mål, beslut & projekt",
+          "priority": 25
+        }
+      ]
+    }
+  ]
+}

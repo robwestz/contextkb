@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "ContextKB Browser Bridge",
+  "version": "1.0.0",
+  "description": "Skickar aktiva flikbyten, sökningar och exakt is_incognito-flagga lokalt till ContextKB (127.0.0.1:8765).",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:8765/*"],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+"""
+ContextEngine — sammanhållen huvudfasad för hela kontextdatabasen och kunskapsbasen.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from .comm_debt import CommunicationDebtAuditor
+from .config import ContextEngineConfig, get_config
+from .contracts import CollectorProtocol, ContextBlockProtocol, KnowledgeStoreProtocol
+from .memory_files import MemoryFileManager
+from .models import (
+    CommunicationDebtRecord,
+    ContextPacket,
+    ContextSourceType,
+    HandoffContract,
+    KnowledgeNode,
+    RawContextEvent,
+    VerificationStatus,
+    utc_now,
+)
+from .modes import ComposableContextMode, build_default_modes, load_modes_from_json
+from .pipeline import (
+    CommunicationDebtDetectorStep,
+    ContextPipeline,
+    DeduplicateStep,
+    EntityAndSignalExtractionStep,
+    EpisodeSegmentationStep,
+    IngestPipelineContext,
+    IngestPipelineResult,
+    KnowledgeDistillationStep,
+    PolicyFilterStep,
+)
+from .policy import CapturePolicy, CaptureRule
+from .registry import ContextServiceRegistry
+from .store import SQLiteContextKnowledgeStore
+from .usefulness import GraphCentralityCalculator, UsefulnessScorer
+
+
+class ContextEngine:
+    """Fasad som knyter ihop lagring, policy, pipeline, användbarhetsmotor, comm-debt och lägen."""
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        memory_dir: Optional[str] = None,
+        config: Optional[ContextEngineConfig] = None,
+        policy: Optional[CapturePolicy] = None,
+        siex_extractor: Optional[Any] = None,
+    ) -> None:
+        self.config = config or get_config()
+        resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
+        resolved_mem = memory_dir if memory_dir is not None else (
+            None if resolved_db == ":memory:" else self.config.resolved_memory_dir()
+        )
+
+        self.store = SQLiteContextKnowledgeStore(db_path=resolved_db)
+        self.scorer = UsefulnessScorer(config=self.config)
+        self.auditor = CommunicationDebtAuditor(config=self.config)
+        self.memory_files = MemoryFileManager(
+            memory_dir=resolved_mem,
+            max_shard_tokens=self.config.max_shard_tokens,
+        )
+
+        stored_policy = self.store.load_policy()
+        self.policy = policy or stored_policy or CapturePolicy.default_policy(
+            drop_incognito=self.config.drop_incognito_by_default
+        )
+        self.store.save_policy(self.policy)
+
+        self.pipeline = (
+            ContextPipeline("context-kb-v1")
+            .add_step(DeduplicateStep())
+            .add_step(PolicyFilterStep())
+            .add_step(EntityAndSignalExtractionStep(siex_extractor=siex_extractor))
+            .add_step(EpisodeSegmentationStep())
+            .add_step(KnowledgeDistillationStep())
+            .add_step(CommunicationDebtDetectorStep())
+        )
+
+        self.registry = ContextServiceRegistry()
+        self.registry.register_component(KnowledgeStoreProtocol, "SQLiteContextKnowledgeStore", self.store)
+        for mode in build_default_modes():
+            self.registry.register_mode(mode)
+        if self.config.custom_modes_path and Path(self.config.custom_modes_path).exists():
+            self.load_modes_file(self.config.custom_modes_path)
+
+    # -- Policy / UI-styrning --
+
+    def add_capture_rule(self, rule: CaptureRule) -> None:
+        self.policy.upsert_rule(rule)
+        self.store.save_policy(self.policy)
+
+    def remove_capture_rule(self, rule_id: str) -> bool:
+        removed = self.policy.remove_rule(rule_id)
+        if removed:
+            self.store.save_policy(self.policy)
+        return removed
+
+    def toggle_capture_rule(self, rule_id: str, enabled: bool) -> bool:
+        changed = self.policy.set_rule_enabled(rule_id, enabled)
+        if changed:
+            self.store.save_policy(self.policy)
+        return changed
+
+    def toggle_source(self, source_type: ContextSourceType, enabled: bool) -> None:
+        self.policy.set_source_enabled(source_type, enabled)
+        self.store.save_policy(self.policy)
+
+    def purge_matching_policy(self) -> int:
+        """Radera tidigare lagrade events som numera blockeras av aktiv policy."""
+        blocked_ids = [
+            evt.event_id
+            for evt in self.store.get_all_events(limit=10000)
+            if not self.policy.evaluate(evt).allowed
+        ]
+        return self.store.delete_events(blocked_ids)
+
+    # -- Ingestion --
+
+    async def ingest(self, event: RawContextEvent) -> IngestPipelineResult:
+        ctx = IngestPipelineContext(
+            event=event,
+            store=self.store,
+            policy=self.policy,
+            scorer=self.scorer,
+            auditor=self.auditor,
+            memory_files=self.memory_files,
+            config=self.config,
+        )
+        return await self.pipeline.run(ctx)
+
+    def ingest_sync(self, event: RawContextEvent) -> IngestPipelineResult:
+        return asyncio.run(self.ingest(event))
+
+    def poll_collector(self, collector: CollectorProtocol) -> List[IngestPipelineResult]:
+        return [self.ingest_sync(evt) for evt in collector.poll()]
+
+    # -- Knowledge Base: feedback, förklaring & underhåll --
+
+    def record_feedback(
+        self,
+        canonical_key: str,
+        helpful: bool,
+        confirm_fact: bool = False,
+    ) -> Optional[KnowledgeNode]:
+        node = self.store.get_node_by_key(canonical_key)
+        if node is None:
+            return None
+        if helpful:
+            node.helpful_votes += 1
+        else:
+            node.unhelpful_votes += 1
+        if confirm_fact:
+            node.verification_status = VerificationStatus.USER_CONFIRMED
+
+        all_nodes = self.store.get_all_nodes()
+        cent = GraphCentralityCalculator.compute(
+            [n.node_id for n in all_nodes],
+            self.store.get_all_edge_tuples(),
+        )
+        deg = self.store.get_node_degree(node.node_id)
+        node.usefulness = self.scorer.score(node, degree=deg, centrality=cent.get(node.node_id, 0.0))
+        node.is_evergreen = node.usefulness.composite_score >= self.config.evergreen_threshold
+        self.store.upsert_node(node)
+        if self.memory_files.enabled:
+            self.memory_files.sync_evergreen_kb(
+                self.store.get_top_nodes(limit=25, min_usefulness=self.config.canonical_threshold)
+            )
+        return node
+
+    def explain_node(self, canonical_key: str) -> str:
+        node = self.store.get_node_by_key(canonical_key)
+        if node is None:
+            return f"Hittade ingen nod med nyckel {canonical_key!r}."
+        return self.scorer.explain(node)
+
+    def maintain(self, reference_time: Optional[datetime] = None) -> Dict[str, Any]:
+        now = reference_time or utc_now()
+        all_nodes = self.store.get_all_nodes()
+        cent = GraphCentralityCalculator.compute(
+            [n.node_id for n in all_nodes],
+            self.store.get_all_edge_tuples(),
+        )
+        for node in all_nodes:
+            deg = self.store.get_node_degree(node.node_id)
+            node.usefulness = self.scorer.score(
+                node, degree=deg, centrality=cent.get(node.node_id, 0.0), now=now
+            )
+            node.is_evergreen = node.usefulness.composite_score >= self.config.evergreen_threshold
+            self.store.upsert_node(node)
+
+        pruned = self.store.compact_old_events(self.config.raw_event_retention_days, reference_time=now)
+        if self.memory_files.enabled:
+            self.memory_files.sync_evergreen_kb(
+                self.store.get_top_nodes(limit=25, min_usefulness=self.config.canonical_threshold)
+            )
+        return {
+            "nodes_recalculated": len(all_nodes),
+            "raw_events_pruned": pruned,
+            "stats": self.store.get_stats(),
+        }
+
+    # -- Kommunikationsskuld & Handoff --
+
+    def audit_handoff_file(
+        self,
+        file_path: str | Path,
+        *,
+        workspace: str = "global",
+        source_actor: str = "agent:planner",
+        target_actor: str = "agent:coder",
+        save_to_db: bool = True,
+    ) -> CommunicationDebtRecord:
+        record = self.auditor.audit_file(
+            file_path,
+            workspace=workspace,
+            source_actor=source_actor,
+            target_actor=target_actor,
+        )
+        if save_to_db and record.verdict != "PASS":
+            self.store.save_comm_debt(record)
+        return record
+
+    def build_handoff_contract(
+        self,
+        workspace: str,
+        target_actor: str,
+        domain_outcome_dod: Sequence[str],
+        explicit_non_negotiables: Sequence[str] = (),
+        resolve_debts: bool = False,
+    ) -> HandoffContract:
+        debts = self.store.get_open_comm_debt(workspace=workspace, limit=5)
+        pkt = self.assemble_mode("prompt_compiler", query=workspace, workspace=workspace, token_budget=1200)
+        contract = self.auditor.compile_handoff_contract(
+            workspace=workspace,
+            target_actor=target_actor,
+            domain_outcome_dod=domain_outcome_dod,
+            self_contained_context=pkt.render_prompt(),
+            debts=debts,
+            explicit_non_negotiables=explicit_non_negotiables,
+        )
+        if resolve_debts and debts:
+            self.store.resolve_comm_debt([d.debt_id for d in debts])
+        return contract
+
+    # -- Lägen --
+
+    def load_modes_file(self, path: str | Path) -> List[str]:
+        loaded: List[str] = []
+        for mode in load_modes_from_json(path):
+            self.registry.register_mode(mode)
+            loaded.append(mode.name)
+        return loaded
+
+    def compose_custom_mode(
+        self,
+        name: str,
+        description: str,
+        blocks: Sequence[ContextBlockProtocol],
+        directives: Sequence[str],
+        token_budget: int = 1500,
+        register: bool = True,
+    ) -> ComposableContextMode:
+        mode = ComposableContextMode(
+            name=name,
+            description=description,
+            blocks=blocks,
+            system_directives=directives,
+            default_token_budget=token_budget,
+        )
+        if register:
+            self.registry.register_mode(mode)
+        return mode
+
+    def assemble_mode(
+        self,
+        mode_name: str,
+        query: str = "",
+        token_budget: Optional[int] = None,
+        **params: Any,
+    ) -> ContextPacket:
+        mode = self.registry.get_mode(mode_name)
+        return mode.assemble(self.store, query=query, token_budget=token_budget, **params)
+
+    def status_summary(self) -> str:
+        stats = self.store.get_stats()
+        active_rules = sum(1 for r in self.policy.rules if r.enabled)
+        return (
+            f"ContextKB Engine Status\n"
+            f"  DB:                 {self.store.db_path}\n"
+            f"  Minnesfiler:        {self.memory_files.base_dir or 'inaktiverat'}\n"
+            f"  Events lagrade:     {stats['events']}\n"
+            f"  Episoder:           {stats['episodes']}\n"
+            f"  Kunskapsnoder:      {stats['knowledge_nodes']} "
+            f"(tiers={stats['tiers']}, snitt-usefulness={stats['avg_node_usefulness']})\n"
+            f"  Grafkanter:         {stats['knowledge_edges']}\n"
+            f"  Öppen comm-skuld:   {stats['open_comm_debt']}\n"
+            f"  Policy-regler:      {active_rules}/{len(self.policy.rules)} aktiva\n"
+            f"  Registrerade lägen: {len(self.registry.list_modes())} ({', '.join(sorted(self.registry.list_modes()))})"
+        )
+
+    def close(self) -> None:
+        self.store.close()

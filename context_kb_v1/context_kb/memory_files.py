@@ -1,0 +1,100 @@
+# -*- coding: utf-8 -*-
+"""
+Lokala, tokenbegränsade minnesfiler på disk.
+
+Håller kontexten fysiskt överskådlig och tokeneffektiv:
+  - ``present_context.md``: enbart det rullande presens-fönstret (rubricerat)
+  - ``evergreen_kb.md``: destillerad översikt över dina CANONICAL/EVERGREEN-noder
+  - ``shards/YYYY-MM-DD_shard_NNN.jsonl``: automatiskt roterande shards (max_shard_tokens)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional, Sequence
+
+from .models import Episode, KnowledgeNode, RawContextEvent, estimate_tokens, utc_now
+
+
+class MemoryFileManager:
+    def __init__(self, memory_dir: Optional[str], max_shard_tokens: int = 4000) -> None:
+        self.base_dir: Optional[Path] = Path(memory_dir) if memory_dir else None
+        self.max_shard_tokens = max_shard_tokens
+        if self.base_dir is not None:
+            (self.base_dir / "shards").mkdir(parents=True, exist_ok=True)
+
+    @property
+    def enabled(self) -> bool:
+        return self.base_dir is not None
+
+    def append_event_to_shard(self, event: RawContextEvent) -> Optional[Path]:
+        if self.base_dir is None:
+            return None
+        shards_dir = self.base_dir / "shards"
+        date_prefix = event.timestamp.strftime("%Y-%m-%d")
+        existing = sorted(shards_dir.glob(f"{date_prefix}_shard_*.jsonl"))
+
+        line = json.dumps(
+            {
+                "id": event.event_id,
+                "ts": event.timestamp.isoformat(),
+                "src": event.source_type.value,
+                "kind": event.kind.value,
+                "app": event.app_name,
+                "url": event.url,
+                "ws": event.workspace,
+                "txt": event.content[:280],
+            },
+            ensure_ascii=False,
+        )
+        line_tokens = estimate_tokens(line)
+
+        if not existing:
+            target = shards_dir / f"{date_prefix}_shard_001.jsonl"
+        else:
+            latest = existing[-1]
+            cur_tokens = estimate_tokens(latest.read_text(encoding="utf-8")) if latest.exists() else 0
+            if cur_tokens + line_tokens > self.max_shard_tokens:
+                target = shards_dir / f"{date_prefix}_shard_{len(existing) + 1:03d}.jsonl"
+            else:
+                target = latest
+
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        return target
+
+    def sync_present_context(self, episodes: Sequence[Episode], window_minutes: int) -> Optional[Path]:
+        if self.base_dir is None:
+            return None
+        target = self.base_dir / "present_context.md"
+        header = [
+            f"# Presens-kontext (rullande fönster: senaste {window_minutes} min)",
+            f"_Uppdaterad: {utc_now().isoformat()}_\n",
+        ]
+        body = [ep.compact_summary for ep in episodes] if episodes else ["_Ingen aktiv presens-episod ännu._"]
+        target.write_text("\n\n".join(header + body) + "\n", encoding="utf-8")
+        return target
+
+    def sync_evergreen_kb(self, nodes: Sequence[KnowledgeNode]) -> Optional[Path]:
+        if self.base_dir is None:
+            return None
+        target = self.base_dir / "evergreen_kb.md"
+        lines = [
+            "# Destillerad Kunskapsbas (Canonical & Evergreen)",
+            f"_Uppdaterad: {utc_now().isoformat()}_\n",
+        ]
+        for n in nodes:
+            lines.append(
+                f"- **{n.title}** (`{n.node_type.value}`, {n.usefulness.tier.value.upper()} "
+                f"{n.usefulness.composite_score:.2f}, status={n.verification_status.value}, "
+                f"källor={','.join(n.sources_seen)})"
+            )
+            if n.facts:
+                lines.append(f"  - Fakta: {' | '.join(n.facts[-3:])}")
+            elif n.summary:
+                lines.append(f"  - Sammanfattning: {n.summary}")
+            if n.related_urls:
+                lines.append(f"  - URL: {n.related_urls[0]}")
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return target
