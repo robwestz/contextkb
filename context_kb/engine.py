@@ -196,7 +196,10 @@ class ContextEngine:
         else:
             node.unhelpful_votes += 1
         if confirm_fact:
+            # Du bekräftar det kortet säger just nu: kortet och dess påståenden blir bekräftade.
             node.verification_status = VerificationStatus.USER_CONFIRMED
+            for claim in node.claims:
+                claim.status = VerificationStatus.USER_CONFIRMED
 
         all_nodes = self.store.get_all_nodes()
         cent = GraphCentralityCalculator.compute(

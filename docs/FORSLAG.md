@@ -139,7 +139,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | `events` | En rad per godkänd, maskerad händelse | – | Innehållet töms 14 dagar efter konsolidering. Fälten som regler matchar på ligger kvar så länge något pekar på händelsen |
 | `episode_steps`, `step_events` | Steg i en episod och vilka händelser steget bygger på | `steps_json` | Steg utan kvarvarande händelser tas bort. Brusepisoder efter 14 dagar, övriga efter 90 |
 | `knowledge_nodes` (kort) | Nyckel, typ, titel, nivå, poäng | – | När sista påståendet försvinner, eller EPHEMERAL utan nytt belägg i 30 dagar |
-| `claims` | Ett påstående: kort, slag, text, status, giltighet | `summary`, `facts_json`, `open_questions_json` | När sista källan försvinner eller du avvisar det |
+| `claims` | Ett påstående: kort, slag, text, status, giltighet. Även kortets adresser och taggar | `summary`, `facts_json`, `open_questions_json`, `related_urls_json`, `tags_json` | När sista källan försvinner eller du avvisar det |
 | `claim_sources` | Påstående till händelse | – | Med händelsen |
 | `knowledge_edges`, `edge_sources` | Relation mellan två kort och dess källhändelser | `evidence_json` | När sista källan försvinner |
 | `packets`, `packet_cards` | Serverat paket och korten det innehöll | – | Efter 90 dagar |
@@ -149,6 +149,10 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | `ingest_rejects` | Antal avslag per regel och dag, utan innehåll | – | Efter 90 dagar |
 
 Schemaversionen ligger i `PRAGMA user_version`. Databasen körs med `secure_delete` påslaget, även i FTS5, och WAL trunkeras efter rensning.
+
+En tabell läggs till av migreringen i den fas där dess källa byggs. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
+
+Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
 
 ## 6. Kunskapskortet
 
@@ -162,7 +166,9 @@ Schemaversionen ligger i `PRAGMA user_version`. Databasen körs med `secure_dele
 | Begrepp | Vad betyder det i mitt sammanhang? | `definition`, `used_in` | `deep_research_synthesizer` |
 | Person eller agent | Vilken roll, och hur mycket läser den? | `role`, `read_coverage` | `comm_debt_auditor`, kontrakt |
 
-Formuleringsregler, kontrollerade maskinellt före lagring:
+Intaget skapar sju slag deterministiskt, ett per händelse och kort: `seen` (rå iakttagelse, alla korttyper), `question`, `status`, `decision`, `outcome`, `symptom` och `state`. Därtill bär kortet `url` och `tag` som påståenden med källa. Övriga slag i tabellen kommer från förgyllningen i fas 4. Påståendets status följer aktören: en agents händelse ger `claimed`, din ger `observed`.
+
+Formuleringsregler för förgyllda påståenden, kontrollerade maskinellt före lagring:
 
 1. Ett påstående per rad, högst 240 tecken.
 2. Självbärande: inga hänvisningar utanför kortet. Revisorns lista över implicita fraser används som spärr.
@@ -317,7 +323,7 @@ Varje rad avslutas med gröna tester och en commit. Siffror märkta "förslag" �
 |---|---|---|---|
 | 1a | Grind: avbryter vid fel, maskerar alla fält, validerar regler, UTC | Kanarie i valfritt fält når aldrig disk; trasig regel ger avslag | Klar. `tests/test_gate.py`, 15 tester |
 | 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Klar. `tests/test_http_access.py`, 12 tester. Tilläggets inställningssida kräver provkörning i Chrome och Canary |
-| 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Ej påbörjad |
+| 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Klar. `tests/test_store_v2.py`, 10 tester. En databas skapad med v1-koden gav samma kort, antal och kantvikter efter öppning |
 | 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Ej påbörjad |
 | 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Ej påbörjad |
 | 2 | Fångst: tillägg med vistelsetid, fönster, git, skalkrok, dokument, urklipp, `note`, sessioner, `install`, `doctor` | Varje händelsetyp kommer från sin källa; omstart ändrar ingen poäng | Ej påbörjad |

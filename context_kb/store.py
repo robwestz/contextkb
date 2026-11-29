@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Lokal SQLite + WAL + FTS5 kontextdatabas och kunskapsgraf.
+Lokal SQLite + WAL + FTS5 kontextdatabas och kunskapsgraf (schema v2).
+
+Varje härledd rad pekar på händelserna den bygger på: episodsteg via ``step_events``, påståenden via
+``claim_sources`` och kanter via ``edge_sources``. En kants vikt är summan av dess källors vikter.
 
 All sökning har deterministisk ordning (tie-breakers på canonical_key/timestamp) så att
 samma databas + samma fråga alltid ger exakt samma resultat.
@@ -15,7 +18,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .migrations import V2_TABLES_SQL, migrate_v1_to_v2
 from .models import (
+    Claim,
+    ClaimKind,
     CommunicationDebtRecord,
     ContextSourceType,
     Episode,
@@ -91,7 +97,6 @@ class SQLiteContextKnowledgeStore:
         title TEXT NOT NULL,
         apps_json TEXT NOT NULL,
         entities_json TEXT NOT NULL,
-        steps_json TEXT NOT NULL,
         compact_summary TEXT NOT NULL,
         token_estimate INTEGER NOT NULL
     );
@@ -102,13 +107,8 @@ class SQLiteContextKnowledgeStore:
         canonical_key TEXT UNIQUE NOT NULL,
         title TEXT NOT NULL,
         node_type TEXT NOT NULL,
-        summary TEXT,
-        facts_json TEXT NOT NULL,
-        open_questions_json TEXT NOT NULL,
-        related_urls_json TEXT NOT NULL,
         sources_seen_json TEXT NOT NULL,
         sessions_seen_json TEXT NOT NULL,
-        tags_json TEXT NOT NULL,
         verification_status TEXT NOT NULL,
         occurrence_count INTEGER NOT NULL,
         decision_mentions INTEGER NOT NULL,
@@ -131,7 +131,6 @@ class SQLiteContextKnowledgeStore:
         target_node_id TEXT NOT NULL,
         relation TEXT NOT NULL,
         weight REAL NOT NULL,
-        evidence_json TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(source_node_id, target_node_id, relation)
     );
@@ -155,7 +154,8 @@ class SQLiteContextKnowledgeStore:
         verdict TEXT NOT NULL DEFAULT 'PASS',
         risk_reasons_json TEXT NOT NULL,
         required_fixes_json TEXT NOT NULL,
-        resolved INTEGER NOT NULL DEFAULT 0
+        resolved INTEGER NOT NULL DEFAULT 0,
+        source_event_id TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_debt_open ON communication_debt(resolved, debt_score DESC);
 
@@ -180,7 +180,9 @@ class SQLiteContextKnowledgeStore:
         entities,
         compact_summary
     );
-    """
+    """ + V2_TABLES_SQL
+
+    SCHEMA_VERSION = 2
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
@@ -188,12 +190,33 @@ class SQLiteContextKnowledgeStore:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        try:
+            self._init_schema()
+        except Exception:
+            self._conn.close()  # lämna aldrig filen låst när en migrering misslyckas
+            raise
 
-    @ResilienceGuard.retry_sync(max_tries=3)
     def _init_schema(self) -> None:
+        """Skapa en ny databas i aktuell version, eller lyft en äldre dit."""
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if version == 0:
+            has_v1_tables = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone()
+            version = 1 if has_v1_tables else 0
+        if version > self.SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Databasen har schemaversion {version}, men den här koden förstår högst {self.SCHEMA_VERSION}. "
+                "Uppgradera ContextKB."
+            )
+        if version == 1:
+            migrate_v1_to_v2(self._conn)
         self._conn.executescript(self.SCHEMA_SQL)
+        self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._conn.commit()
+
+    def schema_version(self) -> int:
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     def close(self) -> None:
         self._conn.close()
@@ -292,14 +315,13 @@ class SQLiteContextKnowledgeStore:
                 """
                 INSERT INTO episodes (
                     episode_id, session_id, started_at, updated_at, title,
-                    apps_json, entities_json, steps_json, compact_summary, token_estimate
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    apps_json, entities_json, compact_summary, token_estimate
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
                     title = excluded.title,
                     apps_json = excluded.apps_json,
                     entities_json = excluded.entities_json,
-                    steps_json = excluded.steps_json,
                     compact_summary = excluded.compact_summary,
                     token_estimate = excluded.token_estimate
                 """,
@@ -311,11 +333,36 @@ class SQLiteContextKnowledgeStore:
                     episode.title,
                     json.dumps(episode.apps_involved, ensure_ascii=False),
                     json.dumps(episode.entities, ensure_ascii=False),
-                    json.dumps([s.model_dump(mode="json") for s in episode.steps], ensure_ascii=False),
                     episode.compact_summary,
                     episode.token_estimate,
                 ),
             )
+            # Stegen skrivs om i sin helhet (högst max_events_per_episode rader).
+            self._conn.execute(
+                "DELETE FROM step_events WHERE step_id IN (SELECT step_id FROM episode_steps WHERE episode_id = ?)",
+                (episode.episode_id,),
+            )
+            self._conn.execute("DELETE FROM episode_steps WHERE episode_id = ?", (episode.episode_id,))
+            for position, step in enumerate(episode.steps):
+                self._conn.execute(
+                    "INSERT INTO episode_steps (step_id, episode_id, position, timestamp, heading, detail, app_name, url, entities_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        step.step_id,
+                        episode.episode_id,
+                        position,
+                        step.timestamp.isoformat(),
+                        step.heading,
+                        step.detail,
+                        step.app_name,
+                        step.url,
+                        None if step.entities is None else json.dumps(step.entities, ensure_ascii=False),
+                    ),
+                )
+                for event_id in step.event_ids:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO step_events (step_id, event_id) VALUES (?, ?)", (step.step_id, event_id)
+                    )
             self._conn.execute("DELETE FROM fts_episodes WHERE episode_id = ?", (episode.episode_id,))
             self._conn.execute(
                 "INSERT INTO fts_episodes (episode_id, title, entities, compact_summary) VALUES (?, ?, ?, ?)",
@@ -358,7 +405,77 @@ class SQLiteContextKnowledgeStore:
 
     def get_all_nodes(self) -> List[KnowledgeNode]:
         rows = self._conn.execute("SELECT * FROM knowledge_nodes ORDER BY canonical_key ASC").fetchall()
-        return [self._row_to_node(r) for r in rows]
+        claims = self._load_claims([r["node_id"] for r in rows])
+        return [self._row_to_node(r, claims[r["node_id"]]) for r in rows]
+
+    def _load_claims(self, node_ids: Sequence[str]) -> Dict[str, List[Claim]]:
+        """Läs påståenden och deras källor för flera kort i få frågor."""
+        out: Dict[str, List[Claim]] = {nid: [] for nid in node_ids}
+        ids = list(out.keys())
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            sources: Dict[str, List[str]] = {}
+            for row in self._conn.execute(
+                f"SELECT cs.claim_id, cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id "
+                f"WHERE c.node_id IN ({ph}) ORDER BY cs.rowid ASC",
+                chunk,
+            ):
+                sources.setdefault(row["claim_id"], []).append(row["event_id"])
+            for row in self._conn.execute(
+                f"SELECT * FROM claims WHERE node_id IN ({ph}) ORDER BY node_id ASC, position ASC", chunk
+            ):
+                out[row["node_id"]].append(
+                    Claim(
+                        claim_id=row["claim_id"],
+                        kind=ClaimKind(row["kind"]),
+                        text=row["text"],
+                        status=VerificationStatus(row["status"]),
+                        created_at=datetime.fromisoformat(row["created_at"]),
+                        source_event_ids=sources.get(row["claim_id"], []),
+                    )
+                )
+        return out
+
+    def _sync_claims(self, node: KnowledgeNode) -> None:
+        """Skriv kortets påståenden och källor. Påståenden som lämnat kortet tas bort med sina källor."""
+        existing = {
+            row["claim_id"]
+            for row in self._conn.execute("SELECT claim_id FROM claims WHERE node_id = ?", (node.node_id,))
+        }
+        current = set()
+        for position, claim in enumerate(node.claims):
+            current.add(claim.claim_id)
+            self._conn.execute(
+                """
+                INSERT INTO claims (claim_id, node_id, kind, text, status, created_at, position)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(claim_id) DO UPDATE SET
+                    text = excluded.text, status = excluded.status, position = excluded.position
+                """,
+                (
+                    claim.claim_id,
+                    node.node_id,
+                    claim.kind.value,
+                    claim.text,
+                    claim.status.value,
+                    claim.created_at.isoformat(),
+                    position,
+                ),
+            )
+            for event_id in claim.source_event_ids:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO claim_sources (claim_id, event_id) VALUES (?, ?)", (claim.claim_id, event_id)
+                )
+            # Källor som påståendet släppt (taket MAX_SOURCES_PER_CLAIM) tas bort även i lagret.
+            ph = ",".join("?" for _ in claim.source_event_ids)
+            self._conn.execute(
+                f"DELETE FROM claim_sources WHERE claim_id = ? AND event_id NOT IN ({ph})",
+                [claim.claim_id, *claim.source_event_ids],
+            )
+        for claim_id in sorted(existing - current):
+            self._conn.execute("DELETE FROM claim_sources WHERE claim_id = ?", (claim_id,))
+            self._conn.execute("DELETE FROM claims WHERE claim_id = ?", (claim_id,))
 
     def get_all_edge_tuples(self) -> List[Tuple[str, str, float]]:
         rows = self._conn.execute(
@@ -372,23 +489,17 @@ class SQLiteContextKnowledgeStore:
             self._conn.execute(
                 """
                 INSERT INTO knowledge_nodes (
-                    node_id, canonical_key, title, node_type, summary,
-                    facts_json, open_questions_json, related_urls_json,
-                    sources_seen_json, sessions_seen_json, tags_json,
+                    node_id, canonical_key, title, node_type,
+                    sources_seen_json, sessions_seen_json,
                     verification_status, occurrence_count, decision_mentions,
                     retrieval_hits, helpful_votes, unhelpful_votes,
                     first_seen, last_seen, usefulness_json, usefulness_score, tier, is_evergreen
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(canonical_key) DO UPDATE SET
                     title = excluded.title,
                     node_type = excluded.node_type,
-                    summary = excluded.summary,
-                    facts_json = excluded.facts_json,
-                    open_questions_json = excluded.open_questions_json,
-                    related_urls_json = excluded.related_urls_json,
                     sources_seen_json = excluded.sources_seen_json,
                     sessions_seen_json = excluded.sessions_seen_json,
-                    tags_json = excluded.tags_json,
                     verification_status = excluded.verification_status,
                     occurrence_count = excluded.occurrence_count,
                     decision_mentions = excluded.decision_mentions,
@@ -406,13 +517,8 @@ class SQLiteContextKnowledgeStore:
                     node.canonical_key,
                     node.title,
                     node.node_type.value,
-                    node.summary,
-                    json.dumps(node.facts, ensure_ascii=False),
-                    json.dumps(node.open_questions, ensure_ascii=False),
-                    json.dumps(node.related_urls, ensure_ascii=False),
                     json.dumps(node.sources_seen, ensure_ascii=False),
                     json.dumps(node.sessions_seen, ensure_ascii=False),
-                    json.dumps(node.tags, ensure_ascii=False),
                     node.verification_status.value,
                     node.occurrence_count,
                     node.decision_mentions,
@@ -427,6 +533,7 @@ class SQLiteContextKnowledgeStore:
                     1 if node.is_evergreen else 0,
                 ),
             )
+            self._sync_claims(node)
             self._conn.execute("DELETE FROM fts_nodes WHERE node_id = ?", (node.node_id,))
             self._conn.execute(
                 "INSERT INTO fts_nodes (node_id, title, canonical_key, summary, facts, tags) VALUES (?, ?, ?, ?, ?, ?)",
@@ -452,38 +559,49 @@ class SQLiteContextKnowledgeStore:
 
     @ResilienceGuard.retry_sync(max_tries=3)
     def upsert_edge(self, edge: KnowledgeEdge) -> None:
+        if not edge.evidence_event_ids:
+            raise ValueError("En kant måste peka på minst en källhändelse (evidence_event_ids).")
         with self._conn:
             existing = self._conn.execute(
                 """
-                SELECT edge_id, weight, evidence_json FROM knowledge_edges
+                SELECT edge_id FROM knowledge_edges
                 WHERE source_node_id = ? AND target_node_id = ? AND relation = ?
                 """,
                 (edge.source_node_id, edge.target_node_id, edge.relation),
             ).fetchone()
             if existing:
-                old_ev = json.loads(existing["evidence_json"])
-                merged = list(dict.fromkeys(old_ev + edge.evidence_event_ids))[-20:]
+                edge_id = existing["edge_id"]
                 self._conn.execute(
-                    "UPDATE knowledge_edges SET weight = ?, evidence_json = ?, updated_at = ? WHERE edge_id = ?",
-                    (existing["weight"] + edge.weight, json.dumps(merged), edge.updated_at.isoformat(), existing["edge_id"]),
+                    "UPDATE knowledge_edges SET updated_at = ? WHERE edge_id = ?",
+                    (edge.updated_at.isoformat(), edge_id),
                 )
             else:
+                edge_id = edge.edge_id
                 self._conn.execute(
                     """
                     INSERT INTO knowledge_edges (
-                        edge_id, source_node_id, target_node_id, relation, weight, evidence_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        edge_id, source_node_id, target_node_id, relation, weight, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, ?)
                     """,
                     (
                         edge.edge_id,
                         edge.source_node_id,
                         edge.target_node_id,
                         edge.relation,
-                        edge.weight,
-                        json.dumps(edge.evidence_event_ids, ensure_ascii=False),
                         edge.updated_at.isoformat(),
                     ),
                 )
+            # Varje händelse bidrar en gång per kant. Kantens vikt är summan av källornas vikter.
+            for event_id in edge.evidence_event_ids:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO edge_sources (edge_id, event_id, weight) VALUES (?, ?, ?)",
+                    (edge_id, event_id, edge.weight),
+                )
+            self._conn.execute(
+                "UPDATE knowledge_edges SET weight = (SELECT COALESCE(SUM(weight), 0) FROM edge_sources WHERE edge_id = ?) "
+                "WHERE edge_id = ?",
+                (edge_id, edge_id),
+            )
 
     def get_node_degree(self, node_id: str) -> int:
         row = self._conn.execute(
@@ -568,8 +686,8 @@ class SQLiteContextKnowledgeStore:
                     artifact_ref, artifact_estimated_lines, expected_read_coverage,
                     estimated_unread_lines, implicit_assumptions_json,
                     unanchored_references_json, missing_dod_json, debt_score,
-                    verdict, risk_reasons_json, required_fixes_json, resolved
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    verdict, risk_reasons_json, required_fixes_json, resolved, source_event_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.debt_id,
@@ -589,6 +707,7 @@ class SQLiteContextKnowledgeStore:
                     json.dumps(record.risk_reasons, ensure_ascii=False),
                     json.dumps(record.required_fixes, ensure_ascii=False),
                     1 if record.resolved else 0,
+                    record.source_event_id,
                 ),
             )
 
@@ -635,6 +754,8 @@ class SQLiteContextKnowledgeStore:
         counts["evergreen_nodes"] = int(eg_row["eg"] or 0)
         counts["open_comm_debt"] = int(od_row["od"] or 0)
         counts["tiers"] = {r["tier"]: int(r["c"]) for r in tier_rows}
+        counts["claims"] = int(self._conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0])
+        counts["schema_version"] = self.schema_version()
         return counts
 
     @staticmethod
@@ -658,8 +779,31 @@ class SQLiteContextKnowledgeStore:
             metadata=json.loads(r["metadata_json"] or "{}"),
         )
 
-    @staticmethod
-    def _row_to_episode(r: sqlite3.Row) -> Episode:
+    def _load_steps(self, episode_id: str) -> List[EpisodeStep]:
+        events: Dict[str, List[str]] = {}
+        for row in self._conn.execute(
+            "SELECT se.step_id, se.event_id FROM step_events se JOIN episode_steps s ON s.step_id = se.step_id "
+            "WHERE s.episode_id = ? ORDER BY se.rowid ASC",
+            (episode_id,),
+        ):
+            events.setdefault(row["step_id"], []).append(row["event_id"])
+        return [
+            EpisodeStep(
+                step_id=row["step_id"],
+                timestamp=datetime.fromisoformat(row["timestamp"]),
+                heading=row["heading"],
+                detail=row["detail"],
+                app_name=row["app_name"],
+                url=row["url"],
+                event_ids=events.get(row["step_id"], []),
+                entities=None if row["entities_json"] is None else json.loads(row["entities_json"]),
+            )
+            for row in self._conn.execute(
+                "SELECT * FROM episode_steps WHERE episode_id = ? ORDER BY position ASC", (episode_id,)
+            ).fetchall()
+        ]
+
+    def _row_to_episode(self, r: sqlite3.Row) -> Episode:
         return Episode(
             episode_id=r["episode_id"],
             session_id=r["session_id"],
@@ -668,25 +812,22 @@ class SQLiteContextKnowledgeStore:
             title=r["title"],
             apps_involved=json.loads(r["apps_json"]),
             entities=json.loads(r["entities_json"]),
-            steps=[EpisodeStep.model_validate(s) for s in json.loads(r["steps_json"])],
+            steps=self._load_steps(r["episode_id"]),
             compact_summary=r["compact_summary"],
             token_estimate=int(r["token_estimate"]),
         )
 
-    @staticmethod
-    def _row_to_node(r: sqlite3.Row) -> KnowledgeNode:
+    def _row_to_node(self, r: sqlite3.Row, claims: Optional[List[Claim]] = None) -> KnowledgeNode:
+        if claims is None:
+            claims = self._load_claims([r["node_id"]])[r["node_id"]]
         return KnowledgeNode(
             node_id=r["node_id"],
             canonical_key=r["canonical_key"],
             title=r["title"],
             node_type=NodeType(r["node_type"]),
-            summary=r["summary"] or "",
-            facts=json.loads(r["facts_json"]),
-            open_questions=json.loads(r["open_questions_json"]),
-            related_urls=json.loads(r["related_urls_json"]),
+            claims=claims,
             sources_seen=json.loads(r["sources_seen_json"]),
             sessions_seen=json.loads(r["sessions_seen_json"]),
-            tags=json.loads(r["tags_json"]),
             verification_status=VerificationStatus(r["verification_status"]),
             occurrence_count=int(r["occurrence_count"]),
             decision_mentions=int(r["decision_mentions"]),
@@ -719,4 +860,5 @@ class SQLiteContextKnowledgeStore:
             risk_reasons=json.loads(r["risk_reasons_json"]),
             required_fixes=json.loads(r["required_fixes_json"]),
             resolved=bool(r["resolved"]),
+            source_event_id=r["source_event_id"],
         )

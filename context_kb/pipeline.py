@@ -29,6 +29,7 @@ from .comm_debt import CommunicationDebtAuditor
 from .config import ContextEngineConfig
 from .memory_files import MemoryFileManager
 from .models import (
+    ClaimKind,
     CommunicationDebtRecord,
     Episode,
     EpisodeStep,
@@ -278,10 +279,11 @@ class EpisodeSegmentationStep(IngestStep):
             detail=detail[:240],
             app_name=evt.app_name,
             url=evt.url,
-            event_id=evt.event_id,
+            event_ids=[evt.event_id],
         )
 
         entity_titles = [title for _, title, _ in ctx.extracted_entities]
+        step.entities = list(entity_titles)
         if start_new:
             episode = Episode(
                 session_id=evt.session_id,
@@ -321,7 +323,21 @@ class EpisodeSegmentationStep(IngestStep):
 
 
 class KnowledgeDistillationStep(IngestStep):
-    """Förvandlar händelsen till grafkopplade, poängsatta kunskapsnoder."""
+    """
+    Förvandlar händelsen till grafkopplade, poängsatta kunskapsnoder.
+
+    Varje händelse lägger exakt ett påstående på varje berört kort, med händelsen som källa:
+    en fråga, en handling (se ``FACT_KINDS``) eller annars en iakttagelse. Påståendets status
+    följer aktören: agentens händelser ger ``claimed``, dina ger ``observed``.
+    """
+
+    FACT_KINDS: Dict[EventKind, ClaimKind] = {
+        EventKind.REPO_CLONE: ClaimKind.STATUS,
+        EventKind.DECISION: ClaimKind.DECISION,
+        EventKind.DOMAIN_GOAL: ClaimKind.OUTCOME,
+        EventKind.ERROR_SEEN: ClaimKind.SYMPTOM,
+        EventKind.CODE_CONTEXT: ClaimKind.STATE,
+    }
 
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
         if not ctx.accepted or not ctx.extracted_entities:
@@ -329,6 +345,9 @@ class KnowledgeDistillationStep(IngestStep):
 
         evt = ctx.event
         touched: List[KnowledgeNode] = []
+        by_agent = evt.actor.startswith("agent:")
+        claim_status = VerificationStatus.AGENT_CLAIMED if by_agent else VerificationStatus.OBSERVED
+        text = evt.content.strip()
 
         for canonical_key, title, node_type in ctx.extracted_entities:
             existing = ctx.store.get_node_by_key(canonical_key)
@@ -338,17 +357,11 @@ class KnowledgeDistillationStep(IngestStep):
                     canonical_key=canonical_key,
                     title=title,
                     node_type=node_type,
-                    summary=evt.content[:240] if evt.content else f"Observerad i {evt.app_name}",
                     sources_seen=[evt.app_name],
                     sessions_seen=[evt.session_id],
-                    tags=list(evt.tags),
                     first_seen=evt.timestamp,
                     last_seen=evt.timestamp,
-                    verification_status=(
-                        VerificationStatus.AGENT_CLAIMED
-                        if evt.actor.startswith("agent:")
-                        else VerificationStatus.OBSERVED
-                    ),
+                    verification_status=claim_status,
                 )
             else:
                 node = existing
@@ -358,31 +371,43 @@ class KnowledgeDistillationStep(IngestStep):
                     node.sources_seen.append(evt.app_name)
                 if evt.session_id not in node.sessions_seen:
                     node.sessions_seen.append(evt.session_id)
-                for tag in evt.tags:
-                    if tag not in node.tags:
-                        node.tags.append(tag)
 
-            candidate_url = f"https://github.com/{title}" if node_type == NodeType.REPOSITORY else evt.url
-            if candidate_url and candidate_url not in node.related_urls:
-                node.related_urls.append(candidate_url)
-
-            if evt.kind == EventKind.AGENT_ASK and evt.content:
-                q = evt.content.strip()[:220]
-                if q not in node.open_questions:
-                    node.open_questions.append(q)
-            elif evt.kind in (
-                EventKind.REPO_CLONE,
-                EventKind.DECISION,
-                EventKind.CODE_CONTEXT,
-                EventKind.ERROR_SEEN,
-                EventKind.DOMAIN_GOAL,
-            ):
-                fact = f"[{evt.kind.value}@{evt.app_name}] {evt.content.strip()[:220]}"
-                if fact not in node.facts:
-                    node.facts.append(fact)
+            fact_kind = self.FACT_KINDS.get(evt.kind)
+            if evt.kind == EventKind.AGENT_ASK and text:
+                node.add_claim(ClaimKind.QUESTION, text[:220], claim_status, evt.event_id, evt.timestamp)
+            elif fact_kind is not None:
+                node.add_claim(
+                    fact_kind,
+                    text[:220] or f"{evt.kind.value} i {evt.app_name}",
+                    claim_status,
+                    evt.event_id,
+                    evt.timestamp,
+                )
                 if evt.kind in (EventKind.REPO_CLONE, EventKind.DECISION, EventKind.DOMAIN_GOAL):
                     node.decision_mentions += 1
-                    node.verification_status = VerificationStatus.OBSERVED
+                    # Din egen handling lyfter ett kort som hittills bara vilat på påståenden.
+                    # En agents händelse ändrar aldrig kortets status, och bekräftat förblir bekräftat.
+                    if not by_agent and node.verification_status in (
+                        VerificationStatus.AGENT_CLAIMED,
+                        VerificationStatus.ASSUMED,
+                    ):
+                        node.verification_status = VerificationStatus.OBSERVED
+            else:
+                node.add_claim(
+                    ClaimKind.SEEN,
+                    text[:240] or f"Observerad i {evt.app_name}",
+                    claim_status,
+                    evt.event_id,
+                    evt.timestamp,
+                )
+
+            # Adress och taggar är också påståenden, så att de försvinner med sin händelse.
+            # Ett repos egen adress följer av dess namn och behöver ingen källa.
+            if evt.url and node_type != NodeType.REPOSITORY:
+                node.add_claim(ClaimKind.URL, evt.url, claim_status, evt.event_id, evt.timestamp)
+            for tag in evt.tags:
+                if tag.strip():
+                    node.add_claim(ClaimKind.TAG, tag.strip(), claim_status, evt.event_id, evt.timestamp)
 
             ctx.store.upsert_node(node)
             touched.append(node)
@@ -474,6 +499,7 @@ class CommunicationDebtDetectorStep(IngestStep):
             ),
         )
         if record.verdict != "PASS":
+            record.source_event_id = evt.event_id
             ctx.store.save_comm_debt(record)
             ctx.detected_debt = record
         return ctx

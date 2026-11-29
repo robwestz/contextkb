@@ -49,7 +49,8 @@ python -m unittest discover -s tests -v
 - `context_kb/policy.py` — Deterministisk inkluderings-/exkluderingsmotor + sekretessmaskering.
 - `context_kb/usefulness.py` — 6-dimensionell `UsefulnessScorer`, PageRank och `explain()`.
 - `context_kb/memory_files.py` — Rullande `present_context.md`, `evergreen_kb.md` och tokenbegränsade JSONL-shards.
-- `context_kb/store.py` — SQLite (WAL + FTS5 + grafkanter + comm-debt + policy-state).
+- `context_kb/store.py` — SQLite schema v2 (WAL + FTS5 + grafkanter + comm-debt + policy-state) där steg, påståenden och kanter pekar på sina källhändelser.
+- `context_kb/migrations.py` — Schemamigreringar via `PRAGMA user_version` (v1 → v2 i en transaktion).
 - `context_kb/comm_debt.py` — Systematisk revisor för 10–15 %-regeln, implicita antaganden och utfalls-DoD.
 - `context_kb/pipeline.py` — 7-stegs pipeline där grinden (policy + maskering av alla fält) står först och avbryter vid fel.
 - `context_kb/modes.py` — 4 komponerbara block + 6 standardlägen + deklarativ JSON-laddare.
