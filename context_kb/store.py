@@ -12,6 +12,7 @@ samma databas + samma fråga alltid ger exakt samma resultat.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
 import sqlite3
@@ -61,6 +62,10 @@ def extract_search_tokens(query: str) -> List[str]:
         parts = [p for p in re.split(r"[/._-]+", cleaned) if len(p) >= 2 and p not in STOPWORDS]
         tokens.extend(parts or [cleaned])
     return list(dict.fromkeys(tokens))[:12]
+
+
+# En kant behåller sina senaste källhändelser. Vikten är summan av dem och har därmed ett tak.
+MAX_SOURCES_PER_EDGE = 50
 
 
 def _transactional(func):
@@ -196,13 +201,15 @@ class SQLiteContextKnowledgeStore:
     );
     """ + V2_TABLES_SQL
 
-    SCHEMA_VERSION = 2
+    # v3: FTS-raderna har ett radnummer härlett ur kortets eller episodens id, så att en rad kan
+    # bytas utan att hela indexet genomsöks.
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10)
         self._conn.row_factory = sqlite3.Row
         # Händelserna som den senaste rensningen tog bort (för städning av dagsloggen).
         self.last_purged_event_ids: List[str] = []
@@ -214,6 +221,14 @@ class SQLiteContextKnowledgeStore:
             raise
         # Raderat innehåll skrivs över med nollor, även i FTS-indexen (M2).
         self._conn.execute("PRAGMA secure_delete = ON")
+        # WAL + NORMAL: en commit per händelse utan fsync varje gång. Databasen kan aldrig bli korrupt av
+        # ett avbrott; vid strömavbrott kan de allra senaste händelserna gå förlorade.
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        # Större sidcache och glesare WAL-kontrollpunkter håller intagstiden jämn när databasen växer.
+        self._conn.execute("PRAGMA cache_size = -65536")       # 64 MB
+        self._conn.execute("PRAGMA wal_autocheckpoint = 4000")  # sidor, ca 16 MB (större gav längre stopp i mätningen)
+        self._conn.execute("PRAGMA journal_size_limit = 67108864")
+        self._savepoint_seq = 0
         self.fts_secure_delete = True
         for table in ("fts_nodes", "fts_episodes"):
             try:
@@ -237,9 +252,42 @@ class SQLiteContextKnowledgeStore:
             )
         if version == 1:
             migrate_v1_to_v2(self._conn)
+            version = 2
         self._conn.executescript(self.SCHEMA_SQL)
+        if version == 2:
+            self._rebuild_fts()
         self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._conn.commit()
+
+    @staticmethod
+    def _fts_rowid(identifier: str) -> int:
+        """Stabilt radnummer för FTS-raden som hör till ett kort eller en episod."""
+        return int(hashlib.sha1(identifier.encode("utf-8")).hexdigest()[:15], 16)
+
+    def _write_node_fts(self, node: KnowledgeNode) -> None:
+        rowid = self._fts_rowid(node.node_id)
+        self._conn.execute("DELETE FROM fts_nodes WHERE rowid = ?", (rowid,))
+        self._conn.execute(
+            "INSERT INTO fts_nodes (rowid, node_id, title, canonical_key, summary, facts, tags) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rowid, node.node_id, node.title, node.canonical_key, node.summary, " ".join(node.facts), " ".join(node.tags)),
+        )
+
+    def _write_episode_fts(self, episode: Episode) -> None:
+        rowid = self._fts_rowid(episode.episode_id)
+        self._conn.execute("DELETE FROM fts_episodes WHERE rowid = ?", (rowid,))
+        self._conn.execute(
+            "INSERT INTO fts_episodes (rowid, episode_id, title, entities, compact_summary) VALUES (?, ?, ?, ?, ?)",
+            (rowid, episode.episode_id, episode.title, " ".join(episode.entities), episode.compact_summary),
+        )
+
+    def _rebuild_fts(self) -> None:
+        """Bygg om båda FTS-indexen ur korten och episoderna (indexen är härledda och kan alltid återskapas)."""
+        self._conn.execute("DELETE FROM fts_nodes")
+        self._conn.execute("DELETE FROM fts_episodes")
+        for node in self.get_all_nodes():
+            self._write_node_fts(node)
+        for row in self._conn.execute("SELECT * FROM episodes").fetchall():
+            self._write_episode_fts(self._row_to_episode(row))
 
     @contextmanager
     def _transaction(self):
@@ -247,6 +295,9 @@ class SQLiteContextKnowledgeStore:
         Återinträdbar transaktion. Bara det yttersta blocket gör commit eller rollback, så en
         sammansatt operation (t.ex. en rensning) antingen genomförs helt eller inte alls.
         """
+        if self._tx_depth == 0 and not self._conn.in_transaction:
+            # Tar skrivlåset direkt: två processer mot samma databas väntar på varandra i stället för att krocka.
+            self._conn.execute("BEGIN IMMEDIATE")
         self._tx_depth += 1
         try:
             yield
@@ -263,6 +314,32 @@ class SQLiteContextKnowledgeStore:
     def transaction(self):
         """Publik variant för anropare som vill samla flera skrivningar i en transaktion."""
         return self._transaction()
+
+    @contextmanager
+    def savepoint(self):
+        """
+        Delsteg inom en transaktion. Kastar blocket rullas bara dess egna skrivningar tillbaka;
+        det som skrevs före blocket står kvar och den yttre transaktionen fortsätter.
+        """
+        with self._transaction():
+            self._savepoint_seq += 1
+            name = f"sp_{self._savepoint_seq}"
+            self._conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute(f"ROLLBACK TO {name}")
+                self._conn.execute(f"RELEASE {name}")
+                raise
+            else:
+                self._conn.execute(f"RELEASE {name}")
+
+    def has_event(self, event_id: str) -> bool:
+        return self._conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone() is not None
+
+    def policy_updated_at(self) -> Optional[str]:
+        row = self._conn.execute("SELECT updated_at FROM capture_policy_state WHERE policy_key = 'active'").fetchone()
+        return row["updated_at"] if row else None
 
     def schema_version(self) -> int:
         return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
@@ -382,13 +459,23 @@ class SQLiteContextKnowledgeStore:
                     episode.token_estimate,
                 ),
             )
-            # Stegen skrivs om i sin helhet (högst max_events_per_episode rader).
-            self._conn.execute(
-                "DELETE FROM step_events WHERE step_id IN (SELECT step_id FROM episode_steps WHERE episode_id = ?)",
-                (episode.episode_id,),
-            )
-            self._conn.execute("DELETE FROM episode_steps WHERE episode_id = ?", (episode.episode_id,))
+            # Vanligast är att ett steg läggs till sist: då skrivs bara det nya. Annars skrivs stegen om.
+            stored_steps = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT step_id FROM episode_steps WHERE episode_id = ? ORDER BY position ASC", (episode.episode_id,)
+                ).fetchall()
+            ]
+            keep = len(stored_steps) if [s.step_id for s in episode.steps][: len(stored_steps)] == stored_steps else 0
+            if keep == 0 and stored_steps:
+                self._conn.execute(
+                    "DELETE FROM step_events WHERE step_id IN (SELECT step_id FROM episode_steps WHERE episode_id = ?)",
+                    (episode.episode_id,),
+                )
+                self._conn.execute("DELETE FROM episode_steps WHERE episode_id = ?", (episode.episode_id,))
             for position, step in enumerate(episode.steps):
+                if position < keep:
+                    continue
                 self._conn.execute(
                     "INSERT INTO episode_steps (step_id, episode_id, position, timestamp, heading, detail, app_name, url, entities_json) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -408,11 +495,7 @@ class SQLiteContextKnowledgeStore:
                     self._conn.execute(
                         "INSERT OR IGNORE INTO step_events (step_id, event_id) VALUES (?, ?)", (step.step_id, event_id)
                     )
-            self._conn.execute("DELETE FROM fts_episodes WHERE episode_id = ?", (episode.episode_id,))
-            self._conn.execute(
-                "INSERT INTO fts_episodes (episode_id, title, entities, compact_summary) VALUES (?, ?, ?, ?)",
-                (episode.episode_id, episode.title, " ".join(episode.entities), episode.compact_summary),
-            )
+            self._write_episode_fts(episode)
 
     def get_latest_episode(self, session_id: str) -> Optional[Episode]:
         row = self._conn.execute(
@@ -448,6 +531,12 @@ class SQLiteContextKnowledgeStore:
         ).fetchone()
         return self._row_to_node(row) if row else None
 
+    def get_node_ref(self, canonical_key: str) -> Optional[sqlite3.Row]:
+        """Bara kortets id (``.node_id`` via ``row['node_id']``), utan att läsa påståenden. None om kortet saknas."""
+        return self._conn.execute(
+            "SELECT node_id FROM knowledge_nodes WHERE canonical_key = ?", (canonical_key,)
+        ).fetchone()
+
     def get_all_nodes(self) -> List[KnowledgeNode]:
         rows = self._conn.execute("SELECT * FROM knowledge_nodes ORDER BY canonical_key ASC").fetchall()
         claims = self._load_claims([r["node_id"] for r in rows])
@@ -460,13 +549,17 @@ class SQLiteContextKnowledgeStore:
         for start in range(0, len(ids), 400):
             chunk = ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            sources: Dict[str, List[str]] = {}
+            # CROSS JOIN låser ordningen: först kortets påståenden (index), sedan deras källor (primärnyckel).
+            # Utan det kan SQLite välja att gå igenom hela claim_sources. Källorna sorteras här i den
+            # ordning de lades till.
+            found: Dict[str, List[Tuple[int, str]]] = {}
             for row in self._conn.execute(
-                f"SELECT cs.claim_id, cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id "
-                f"WHERE c.node_id IN ({ph}) ORDER BY cs.rowid ASC",
+                f"SELECT cs.claim_id, cs.event_id, cs.rowid AS rid FROM claims c CROSS JOIN claim_sources cs "
+                f"ON cs.claim_id = c.claim_id WHERE c.node_id IN ({ph})",
                 chunk,
             ):
-                sources.setdefault(row["claim_id"], []).append(row["event_id"])
+                found.setdefault(row["claim_id"], []).append((row["rid"], row["event_id"]))
+            sources: Dict[str, List[str]] = {cid: [e for _, e in sorted(items)] for cid, items in found.items()}
             for row in self._conn.execute(
                 f"SELECT * FROM claims WHERE node_id IN ({ph}) ORDER BY node_id ASC, position ASC", chunk
             ):
@@ -485,12 +578,35 @@ class SQLiteContextKnowledgeStore:
     def _sync_claims(self, node: KnowledgeNode) -> None:
         """Skriv kortets påståenden och källor. Påståenden som lämnat kortet tas bort med sina källor."""
         existing = {
-            row["claim_id"]
-            for row in self._conn.execute("SELECT claim_id FROM claims WHERE node_id = ?", (node.node_id,))
+            row["claim_id"]: (row["text"], row["status"], row["position"])
+            for row in self._conn.execute(
+                "SELECT claim_id, text, status, position FROM claims WHERE node_id = ?", (node.node_id,)
+            ).fetchall()
         }
+        stored_sources: Dict[str, set] = {}
+        for row in self._conn.execute(
+            "SELECT cs.claim_id, cs.event_id FROM claims c CROSS JOIN claim_sources cs ON cs.claim_id = c.claim_id "
+            "WHERE c.node_id = ?",
+            (node.node_id,),
+        ).fetchall():
+            stored_sources.setdefault(row["claim_id"], set()).add(row["event_id"])
         current = set()
-        for position, claim in enumerate(node.claims):
+        # Ett påstående behåller sitt löpnummer hela livet; nya får nästa lediga. Då förskjuts inga
+        # andra rader när ett gammalt påstående faller för taket, och ordningen är fortfarande tillkomstordningen.
+        next_position = max((stored[2] for stored in existing.values()), default=-1) + 1
+        for claim in node.claims:
             current.add(claim.claim_id)
+            stored = existing.get(claim.claim_id)
+            if stored is not None:
+                position = stored[2]
+                # Bara påståenden som ändrats sedan senast skrivs.
+                if stored[:2] == (claim.text, claim.status.value) and stored_sources.get(
+                    claim.claim_id, set()
+                ) == set(claim.source_event_ids):
+                    continue
+            else:
+                position = next_position
+                next_position += 1
             self._conn.execute(
                 """
                 INSERT INTO claims (claim_id, node_id, kind, text, status, created_at, position)
@@ -518,7 +634,7 @@ class SQLiteContextKnowledgeStore:
                 f"DELETE FROM claim_sources WHERE claim_id = ? AND event_id NOT IN ({ph})",
                 [claim.claim_id, *claim.source_event_ids],
             )
-        for claim_id in sorted(existing - current):
+        for claim_id in sorted(set(existing) - current):
             self._conn.execute("DELETE FROM claim_sources WHERE claim_id = ?", (claim_id,))
             self._conn.execute("DELETE FROM claims WHERE claim_id = ?", (claim_id,))
 
@@ -579,18 +695,7 @@ class SQLiteContextKnowledgeStore:
                 ),
             )
             self._sync_claims(node)
-            self._conn.execute("DELETE FROM fts_nodes WHERE node_id = ?", (node.node_id,))
-            self._conn.execute(
-                "INSERT INTO fts_nodes (node_id, title, canonical_key, summary, facts, tags) VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    node.node_id,
-                    node.title,
-                    node.canonical_key,
-                    node.summary,
-                    " ".join(node.facts),
-                    " ".join(node.tags),
-                ),
-            )
+            self._write_node_fts(node)
 
     def bump_retrieval_hits(self, node_ids: Sequence[str]) -> None:
         if not node_ids:
@@ -636,11 +741,22 @@ class SQLiteContextKnowledgeStore:
                         edge.updated_at.isoformat(),
                     ),
                 )
-            # Varje händelse bidrar en gång per kant. Kantens vikt är summan av källornas vikter.
+            # Varje händelse bidrar en gång per kant. Kantens vikt är summan av källornas vikter,
+            # och bara de senaste MAX_SOURCES_PER_EDGE källorna behålls.
             for event_id in edge.evidence_event_ids:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO edge_sources (edge_id, event_id, weight) VALUES (?, ?, ?)",
                     (edge_id, event_id, edge.weight),
+                )
+            excess = (
+                self._conn.execute("SELECT COUNT(*) FROM edge_sources WHERE edge_id = ?", (edge_id,)).fetchone()[0]
+                - MAX_SOURCES_PER_EDGE
+            )
+            if excess > 0:
+                self._conn.execute(
+                    "DELETE FROM edge_sources WHERE rowid IN "
+                    "(SELECT rowid FROM edge_sources WHERE edge_id = ? ORDER BY rowid ASC LIMIT ?)",
+                    (edge_id, excess),
                 )
             self._conn.execute(
                 "UPDATE knowledge_edges SET weight = (SELECT COALESCE(SUM(weight), 0) FROM edge_sources WHERE edge_id = ?) "
@@ -648,11 +764,19 @@ class SQLiteContextKnowledgeStore:
                 (edge_id, edge_id),
             )
 
-    def get_node_degree(self, node_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM knowledge_edges WHERE source_node_id = ? OR target_node_id = ?",
-            (node_id, node_id),
-        ).fetchone()
+    def get_node_degree(self, node_id: str, cap: Optional[int] = None) -> int:
+        """Antal kanter vid kortet. Med ``cap`` räknas högst så många, vilket håller kostnaden fast för nav."""
+        if cap is not None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM knowledge_edges "
+                "WHERE source_node_id = ? OR target_node_id = ? LIMIT ?)",
+                (node_id, node_id, cap),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM knowledge_edges WHERE source_node_id = ? OR target_node_id = ?",
+                (node_id, node_id),
+            ).fetchone()
         return int(row["cnt"]) if row else 0
 
     def get_neighbors(self, node_id: str, limit: int = 8) -> List[Tuple[str, KnowledgeNode, float]]:
@@ -809,7 +933,7 @@ class SQLiteContextKnowledgeStore:
             "DELETE FROM step_events WHERE step_id IN (SELECT step_id FROM episode_steps WHERE episode_id = ?)", (episode_id,)
         )
         self._conn.execute("DELETE FROM episode_steps WHERE episode_id = ?", (episode_id,))
-        self._conn.execute("DELETE FROM fts_episodes WHERE episode_id = ?", (episode_id,))
+        self._conn.execute("DELETE FROM fts_episodes WHERE rowid = ?", (self._fts_rowid(episode_id),))
         self._conn.execute("DELETE FROM episodes WHERE episode_id = ?", (episode_id,))
 
     def _refresh_episodes(self, episode_ids: Sequence[str], report: Dict[str, int]) -> None:
@@ -852,7 +976,7 @@ class SQLiteContextKnowledgeStore:
             "DELETE FROM claim_sources WHERE claim_id IN (SELECT claim_id FROM claims WHERE node_id = ?)", (node_id,)
         )
         report["claims"] += self._conn.execute("DELETE FROM claims WHERE node_id = ?", (node_id,)).rowcount
-        self._conn.execute("DELETE FROM fts_nodes WHERE node_id = ?", (node_id,))
+        self._conn.execute("DELETE FROM fts_nodes WHERE rowid = ?", (self._fts_rowid(node_id),))
         self._conn.execute("DELETE FROM knowledge_nodes WHERE node_id = ?", (node_id,))
         report["nodes"] += 1
 
@@ -1137,13 +1261,14 @@ class SQLiteContextKnowledgeStore:
         )
 
     def _load_steps(self, episode_id: str) -> List[EpisodeStep]:
-        events: Dict[str, List[str]] = {}
+        found: Dict[str, List[Tuple[int, str]]] = {}
         for row in self._conn.execute(
-            "SELECT se.step_id, se.event_id FROM step_events se JOIN episode_steps s ON s.step_id = se.step_id "
-            "WHERE s.episode_id = ? ORDER BY se.rowid ASC",
+            "SELECT se.step_id, se.event_id, se.rowid AS rid FROM episode_steps s CROSS JOIN step_events se "
+            "ON se.step_id = s.step_id WHERE s.episode_id = ?",
             (episode_id,),
         ):
-            events.setdefault(row["step_id"], []).append(row["event_id"])
+            found.setdefault(row["step_id"], []).append((row["rid"], row["event_id"]))
+        events: Dict[str, List[str]] = {sid: [e for _, e in sorted(items)] for sid, items in found.items()}
         return [
             EpisodeStep(
                 step_id=row["step_id"],

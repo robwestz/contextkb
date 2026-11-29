@@ -120,7 +120,7 @@ _STATUS_RANK = {
 # Högst antal påståenden per kort för slag som annars växer med varje händelse.
 CLAIM_CAPS = {ClaimKind.SEEN: 20, ClaimKind.STATE: 20, ClaimKind.URL: 20}
 # Högst antal källhändelser per påstående; de senaste behålls.
-MAX_SOURCES_PER_CLAIM = 50
+MAX_SOURCES_PER_CLAIM = 10
 # Slag som bär kortets metadata och därför inte räknas som fakta.
 _NON_FACT_KINDS = (ClaimKind.SEEN, ClaimKind.QUESTION, ClaimKind.URL, ClaimKind.TAG)
 

@@ -22,6 +22,8 @@ class MemoryFileManager:
     def __init__(self, memory_dir: Optional[str], max_shard_tokens: int = 4000) -> None:
         self.base_dir: Optional[Path] = Path(memory_dir) if memory_dir else None
         self.max_shard_tokens = max_shard_tokens
+        # Aktuell shard per datum: (fil, uppskattade tokens, löpnummer). Sparar en mappgenomsökning per händelse.
+        self._shard_state: dict = {}
         if self.base_dir is not None:
             (self.base_dir / "shards").mkdir(parents=True, exist_ok=True)
 
@@ -42,6 +44,7 @@ class MemoryFileManager:
             return 0
         wanted = set(event_ids)
         removed = 0
+        self._shard_state.clear()
         for shard in sorted((self.base_dir / "shards").glob("*.jsonl")):
             lines = shard.read_text(encoding="utf-8").splitlines()
             kept = []
@@ -66,6 +69,7 @@ class MemoryFileManager:
         if self.base_dir is None:
             return 0
         removed = 0
+        self._shard_state.clear()
         for shard in sorted((self.base_dir / "shards").glob("*.jsonl")):
             if shard.name[:10] < before_date:
                 shard.unlink()
@@ -77,7 +81,6 @@ class MemoryFileManager:
             return None
         shards_dir = self.base_dir / "shards"
         date_prefix = event.timestamp.strftime("%Y-%m-%d")
-        existing = sorted(shards_dir.glob(f"{date_prefix}_shard_*.jsonl"))
 
         line = json.dumps(
             {
@@ -94,18 +97,22 @@ class MemoryFileManager:
         )
         line_tokens = estimate_tokens(line)
 
-        if not existing:
-            target = shards_dir / f"{date_prefix}_shard_001.jsonl"
-        else:
-            latest = existing[-1]
-            cur_tokens = estimate_tokens(latest.read_text(encoding="utf-8")) if latest.exists() else 0
-            if cur_tokens + line_tokens > self.max_shard_tokens:
-                target = shards_dir / f"{date_prefix}_shard_{len(existing) + 1:03d}.jsonl"
+        state = self._shard_state.get(date_prefix)
+        if state is None or not state[0].exists():
+            existing = sorted(shards_dir.glob(f"{date_prefix}_shard_*.jsonl"), key=lambda p: (len(p.name), p.name))
+            if existing:
+                latest = existing[-1]
+                state = (latest, estimate_tokens(latest.read_text(encoding="utf-8")), len(existing))
             else:
-                target = latest
+                state = (shards_dir / f"{date_prefix}_shard_001.jsonl", 0, 1)
+        target, cur_tokens, index = state
+        if cur_tokens and cur_tokens + line_tokens > self.max_shard_tokens:
+            index += 1
+            target, cur_tokens = shards_dir / f"{date_prefix}_shard_{index:03d}.jsonl", 0
 
         with target.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+        self._shard_state[date_prefix] = (target, cur_tokens + line_tokens, index)
         return target
 
     def sync_present_context(self, episodes: Sequence[Episode], window_minutes: int) -> Optional[Path]:

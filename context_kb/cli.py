@@ -350,8 +350,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 collectors.append(GitWorkspaceCollector(args.git_root))
             print(f"ContextKB watch aktivt: HTTP http://{args.host}:{args.port} + {len(collectors)} lokala insamlare (Ctrl+C avslutar)")
             print("Alla anrop kräver token. Kör 'ctxkb token' och klistra in den i tilläggets inställningar.")
+            # Underhållet (centralitet, poäng, livslängd, minnesfiler) körs vid start och därefter med jämna mellanrum.
+            maintenance_every = max(1, engine.config.maintenance_interval_minutes) * 60
+            next_maintenance = time.monotonic()
             try:
                 while True:
+                    if time.monotonic() >= next_maintenance:
+                        engine.maintain()
+                        next_maintenance = time.monotonic() + maintenance_every
                     for col in collectors:
                         engine.poll_collector(col)
                     time.sleep(args.interval)

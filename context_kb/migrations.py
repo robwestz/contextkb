@@ -202,11 +202,11 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> Dict[str, int]:
             canonical_url = f"https://github.com/{node['title']}" if node["node_type"] == "repository" else None
             for url in json.loads(node["related_urls_json"] or "[]"):
                 if url and url != canonical_url:  # ett repos egen adress följer av namnet och lagras inte
-                    add_claim(node["node_id"], position, "url", url, status, created, by_url.get(url, [])[-50:])
+                    add_claim(node["node_id"], position, "url", url, status, created, by_url.get(url, [])[-10:])
                     position += 1
             for tag in json.loads(node["tags_json"] or "[]"):
                 if tag and tag.strip():
-                    add_claim(node["node_id"], position, "tag", tag.strip(), status, created, by_tag.get(tag, [])[-50:])
+                    add_claim(node["node_id"], position, "tag", tag.strip(), status, created, by_tag.get(tag, [])[-10:])
                     position += 1
         cur.execute(
             """

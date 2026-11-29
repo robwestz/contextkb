@@ -70,6 +70,8 @@ class ContextEngineConfig(BaseSettings):
     # Livslängd för övriga lager (docs/FORSLAG.md avsnitt 5). Brusepisoder följer raw_event_retention_days.
     episode_retention_days: int = 90
     resolved_debt_retention_days: int = 90
+    # Hur ofta tjänsten (watch) kör underhållet: centralitet, poäng, livslängd och minnesfiler.
+    maintenance_interval_minutes: int = 60
 
     # Kommunikationsskuld (10–15 %-regeln & handoff-grindar)
     assumed_foreign_agent_read_ratio: float = 0.15

@@ -61,6 +61,7 @@ class ContextEngine:
         # Ett lås för allt som rör motorn. HTTP-servern och watch-loopen delar det.
         self.lock = threading.RLock()
         self._api_token: Optional[str] = None
+        self._policy_stamp: Optional[str] = None
         self.last_purge_report: Dict[str, int] = {}
         resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
         resolved_mem = memory_dir if memory_dir is not None else (
@@ -80,7 +81,7 @@ class ContextEngine:
             drop_incognito=self.config.drop_incognito_by_default
         )
         self.policy.upgrade_defaults()
-        self.store.save_policy(self.policy)
+        self._save_policy()
 
         # Grinden står först: inget steg läser eller skriver lagret före policy och maskering.
         self.pipeline = (
@@ -106,23 +107,23 @@ class ContextEngine:
     def add_capture_rule(self, rule: CaptureRule) -> None:
         """Lägg till eller ersätt en regel. Kastar ValueError om ett mönster inte går att kompilera."""
         self.policy.upsert_rule(rule)
-        self.store.save_policy(self.policy)
+        self._save_policy()
 
     def remove_capture_rule(self, rule_id: str) -> bool:
         removed = self.policy.remove_rule(rule_id)
         if removed:
-            self.store.save_policy(self.policy)
+            self._save_policy()
         return removed
 
     def toggle_capture_rule(self, rule_id: str, enabled: bool) -> bool:
         changed = self.policy.set_rule_enabled(rule_id, enabled)
         if changed:
-            self.store.save_policy(self.policy)
+            self._save_policy()
         return changed
 
     def toggle_source(self, source_type: ContextSourceType, enabled: bool) -> None:
         self.policy.set_source_enabled(source_type, enabled)
-        self.store.save_policy(self.policy)
+        self._save_policy()
 
     def purge_matching_policy(self, batch_size: int = 2000) -> int:
         """
@@ -214,7 +215,25 @@ class ContextEngine:
 
     # -- Ingestion --
 
+    def _save_policy(self) -> None:
+        self.store.save_policy(self.policy)
+        self._policy_stamp = self.store.policy_updated_at()
+
+    def _refresh_policy(self) -> None:
+        """Läs om policyn om en annan process (t.ex. CLI:t bredvid en igångvarande tjänst) har ändrat den."""
+        stamp = self.store.policy_updated_at()
+        if stamp != self._policy_stamp:
+            stored = self.store.load_policy()
+            if stored is not None:
+                self.policy = stored
+            self._policy_stamp = stamp
+
     async def ingest(self, event: RawContextEvent) -> IngestPipelineResult:
+        """
+        Ta emot en händelse i en enda transaktion: antingen finns hela händelsen i lagret efteråt,
+        eller ingenting av den. Minnesfilerna skrivs först när transaktionen är genomförd.
+        """
+        self._refresh_policy()
         ctx = IngestPipelineContext(
             event=event,
             store=self.store,
@@ -224,7 +243,14 @@ class ContextEngine:
             memory_files=self.memory_files,
             config=self.config,
         )
-        return await self.pipeline.run(ctx)
+        with self.store.transaction():
+            result = await self.pipeline.run(ctx)
+        for hook in ctx.post_commit:
+            try:
+                hook()
+            except Exception as exc:  # noqa: BLE001 - lagret är sanningen; filerna skrivs om vid nästa tillfälle
+                result.errors.append(f"Minnesfil kunde inte skrivas: {type(exc).__name__}: {exc}")
+        return result
 
     def ingest_sync(self, event: RawContextEvent) -> IngestPipelineResult:
         with self.lock:

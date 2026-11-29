@@ -128,7 +128,7 @@ class TestMigrationFromV1(unittest.TestCase):
         build_v1_database(self.path)
         store = SQLiteContextKnowledgeStore(self.path)
         try:
-            self.assertEqual(store.schema_version(), 2)
+            self.assertEqual(store.schema_version(), store.SCHEMA_VERSION)
             self.assertNotIn("steps_json", columns(store._conn, "episodes"))
             self.assertFalse({"facts_json", "related_urls_json", "tags_json"} & columns(store._conn, "knowledge_nodes"))
             self.assertIn("source_event_id", columns(store._conn, "communication_debt"))
@@ -253,8 +253,8 @@ class StoreV2TestCase(unittest.TestCase):
 
 
 class TestProvenance(StoreV2TestCase):
-    def test_fresh_database_is_v2(self) -> None:
-        self.assertEqual(self.engine.store.get_stats()["schema_version"], 2)
+    def test_fresh_database_has_current_schema(self) -> None:
+        self.assertEqual(self.engine.store.get_stats()["schema_version"], SQLiteContextKnowledgeStore.SCHEMA_VERSION)
 
     def test_every_derived_row_points_to_stored_events(self) -> None:
         self.ingest(content="Går in på https://github.com/meta/astryx och https://github.com/dream-num/univer", tags=["spreadsheet"])

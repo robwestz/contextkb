@@ -13,6 +13,11 @@ Stegordning:
 
 Grinden står först så att ingen omaskerad eller ogodkänd händelse når ett steg som läser eller
 skriver lagret. Ett steg med ``abort_on_error = True`` stoppar hela intaget om det kastar.
+
+Motorn kör hela pipelinen i en transaktion per händelse, och varje steg i ett eget delsteg
+(savepoint): ett steg som kastar lämnar inga halva skrivningar efter sig. Filer skrivs först när
+transaktionen är genomförd, via ``ctx.post_commit``. PageRank beräknas i underhållet; intaget
+använder kortets senast kända centralitet.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .comm_debt import CommunicationDebtAuditor
 from .config import ContextEngineConfig
@@ -45,7 +50,7 @@ from .models import (
 )
 from .policy import CapturePolicy
 from .store import SQLiteContextKnowledgeStore
-from .usefulness import GraphCentralityCalculator, UsefulnessScorer
+from .usefulness import UsefulnessScorer
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,9 @@ class IngestPipelineContext:
     detected_debt: Optional[CommunicationDebtRecord] = None
     errors: List[str] = field(default_factory=list)
     timings: Dict[str, float] = field(default_factory=dict)
+    # Filskrivningar som ska ske först när händelsens transaktion är genomförd.
+    post_commit: List[Callable[[], None]] = field(default_factory=list)
+    duplicate_event: bool = False
 
 
 @dataclass
@@ -133,6 +141,11 @@ class DeduplicateStep(IngestStep):
     """Stoppar identiska fönsterbyten/flikstudsar inom ``dedup_window_seconds``."""
 
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
+        # Idempotens: en händelse som redan är lagrad (samma event_id) tas aldrig emot en gång till.
+        if ctx.store.has_event(ctx.event.event_id):
+            ctx.accepted = False
+            ctx.duplicate_event = True
+            return ctx
         prev = ctx.store.get_latest_event(ctx.event.session_id)
         if prev is None:
             return ctx
@@ -182,7 +195,8 @@ class PersistEventStep(IngestStep):
         if not ctx.accepted:
             return ctx
         ctx.store.save_event(ctx.event)
-        ctx.memory_files.append_event_to_shard(ctx.event)
+        event = ctx.event
+        ctx.post_commit.append(lambda: ctx.memory_files.append_event_to_shard(event))
         return ctx
 
 
@@ -313,12 +327,16 @@ class EpisodeSegmentationStep(IngestStep):
         ctx.active_episode = episode
 
         if ctx.memory_files.enabled:
-            recent = ctx.store.get_recent_episodes(
-                minutes=ctx.config.present_window_minutes,
-                session_id=evt.session_id,
-                reference_time=evt.timestamp,
-            )
-            ctx.memory_files.sync_present_context(recent, ctx.config.present_window_minutes)
+
+            def sync_present() -> None:
+                recent = ctx.store.get_recent_episodes(
+                    minutes=ctx.config.present_window_minutes,
+                    session_id=evt.session_id,
+                    reference_time=evt.timestamp,
+                )
+                ctx.memory_files.sync_present_context(recent, ctx.config.present_window_minutes)
+
+            ctx.post_commit.append(sync_present)
         return ctx
 
 
@@ -409,8 +427,10 @@ class KnowledgeDistillationStep(IngestStep):
                 if tag.strip():
                     node.add_claim(ClaimKind.TAG, tag.strip(), claim_status, evt.event_id, evt.timestamp)
 
-            ctx.store.upsert_node(node)
             touched.append(node)
+
+        # Korten skrivs en gång, sist i steget. Fram till dess slås de upp här.
+        local = {node.canonical_key: node for node in touched}
 
         for i in range(len(touched)):
             for j in range(i + 1, len(touched)):
@@ -437,13 +457,15 @@ class KnowledgeDistillationStep(IngestStep):
 
             for prev_title in ctx.active_episode.entities[-5:]:
                 for prefix in ("repo:", "project:", "concept:", "goal:"):
-                    prev_node = ctx.store.get_node_by_key(f"{prefix}{prev_title.lower()}")
-                    if prev_node:
+                    key = f"{prefix}{prev_title.lower()}"
+                    ref = ctx.store.get_node_ref(key) if key not in local else None
+                    prev_id = local[key].node_id if key in local else (ref["node_id"] if ref else None)
+                    if prev_id:
                         for cur_node in touched:
-                            if prev_node.node_id != cur_node.node_id:
+                            if prev_id != cur_node.node_id:
                                 ctx.store.upsert_edge(
                                     KnowledgeEdge(
-                                        source_node_id=prev_node.node_id,
+                                        source_node_id=prev_id,
                                         target_node_id=cur_node.node_id,
                                         relation=rel_label,
                                         weight=weight,
@@ -452,24 +474,28 @@ class KnowledgeDistillationStep(IngestStep):
                                     )
                                 )
 
-        all_nodes = ctx.store.get_all_nodes()
-        centrality = GraphCentralityCalculator.compute(
-            [n.node_id for n in all_nodes],
-            ctx.store.get_all_edge_tuples(),
-        )
+        # Centraliteten räknas om i underhållet (hela grafen). Här används kortets senast kända värde;
+        # ett nytt kort har 0 tills nästa underhåll.
+        threshold = ctx.config.canonical_threshold
+        newly_canonical = False
         for node in touched:
-            deg = ctx.store.get_node_degree(node.node_id)
+            before = node.usefulness.composite_score
+            deg = ctx.store.get_node_degree(node.node_id, cap=4)  # poängen räknar högst fyra kanter
             node.usefulness = ctx.scorer.score(
-                node, degree=deg, centrality=centrality.get(node.node_id, 0.0), now=evt.timestamp
+                node, degree=deg, centrality=node.usefulness.graph_centrality, now=evt.timestamp
             )
+            newly_canonical = newly_canonical or (before < threshold <= node.usefulness.composite_score)
             node.is_evergreen = node.usefulness.composite_score >= ctx.config.evergreen_threshold
             ctx.store.upsert_node(node)
 
         ctx.touched_nodes = touched
 
-        if ctx.memory_files.enabled:
-            ctx.memory_files.sync_evergreen_kb(
-                ctx.store.get_top_nodes(limit=25, min_usefulness=ctx.config.canonical_threshold)
+        # evergreen_kb.md skrivs om när ett kort just kvalat in dit; i övrigt sköter underhållet filen.
+        if ctx.memory_files.enabled and newly_canonical:
+            ctx.post_commit.append(
+                lambda: ctx.memory_files.sync_evergreen_kb(
+                    ctx.store.get_top_nodes(limit=25, min_usefulness=ctx.config.canonical_threshold)
+                )
             )
         return ctx
 
@@ -533,7 +559,8 @@ class ContextPipeline:
                 continue
             t0 = time.perf_counter()
             try:
-                ctx = await step.execute(ctx)
+                with ctx.store.savepoint():
+                    ctx = await step.execute(ctx)
                 executed.append(step.name)
             except Exception as exc:
                 msg = f"{step.name} misslyckades: {type(exc).__name__}: {exc}"
@@ -552,6 +579,8 @@ class ContextPipeline:
         rejection_reason = None
         if ctx.aborted_by:
             rejection_reason = f"step_error:{ctx.aborted_by}"
+        elif ctx.duplicate_event:
+            rejection_reason = "duplicate_event_id"
         elif ctx.deduplicated:
             rejection_reason = "deduplicated"
         elif ctx.policy_decision and not ctx.policy_decision.allowed:

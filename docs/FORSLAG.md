@@ -71,7 +71,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | Del | Status | Tar emot | Lämnar | Mottagare | Klart när |
 |---|---|---|---|---|---|
 | Grind | Byggs om | Varje händelse | Maskerad, godkänd händelse eller avslag med regel-id | Skrivaren; avslagsräknare till Hälsa | Trasig regel ger avslag; kanarie i valfritt fält når aldrig disk |
-| Skrivare | Ny | Kö från HTTP, insamlare och CLI | En transaktion per händelse; känt `event_id` ignoreras | Lagret | Avbruten process lämnar inga halva händelser |
+| Skrivare | Ny | Händelser från HTTP, insamlare och CLI, en i taget: trådar väntar på motorns lås och andra processer på databasens skrivlås | En transaktion per händelse med ett delsteg per pipelinesteg; känt `event_id` ignoreras; filer skrivs efter commit; policyändringar från en annan process läses in före nästa händelse | Lagret | Avbruten process lämnar inga halva händelser |
 | Lager v2 | Byggs om | Händelser, steg, påståenden, kanter | Varje härledd rad pekar på sina källhändelser | Rensning, status, hämtning | Se avsnitt 5 |
 | Rensning | Byggs om | Ny regel, fritext eller borttaget kort | Kaskad genom alla lager, omskrivna filer, säker radering | Du, med förhandsvisning | Bytesökning på kanariesträng i databas och filer ger 0 träffar |
 | Migreringar | Ny | Schemaversion i `user_version` | Stegvis uppgradering | Lagret | Dagens databas öppnas i v2 utan dataförlust |
@@ -154,7 +154,11 @@ Fram till fas 4 räknas händelsernas 14 dagar från händelsens tidpunkt, och b
 
 Rensning finns i tre former. `policy purge` tar bort allt som den aktiva policyn blockerar. `policy purge --text` tar bort allt som innehåller en text på minst tre tecken, även äldre material utan källa. `kb delete` tar bort ett kort med påståenden och kanter, medan händelser och episoder ligger kvar till sin gräns. Varje rensning sker i en transaktion och följs av omräknade poäng, omskrivna minnesfiler, städade FTS-index och trunkerad WAL.
 
-En tabell läggs till av migreringen i den fas där dess källa byggs. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
+Tak som håller raderna per kort och kant begränsade: ett påstående behåller sina 10 senaste källhändelser och en kant sina 50 senaste. En kants vikt är summan av de källor den behåller och har därmed ett tak. Slagen `seen`, `state` och `url` behåller högst 20 påståenden per kort, det första och de senaste.
+
+Centraliteten (PageRank) räknas i underhållet. Intaget använder kortets senast kända värde, och ett nytt kort har 0 tills nästa underhåll. `ctxkb watch` kör underhållet vid start och därefter varje timme (`CTXKB_MAINTENANCE_INTERVAL_MINUTES`); utan tjänsten körs det med `ctxkb kb maintain`.
+
+En tabell läggs till av migreringen i den fas där dess källa byggs. Version 3 (fas 1e) ger FTS-raderna ett radnummer härlett ur kortets eller episodens id. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
 
 Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
 
@@ -329,7 +333,7 @@ Varje rad avslutas med gröna tester och en commit. Siffror märkta "förslag" �
 | 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Klar. `tests/test_http_access.py`, 12 tester. Tilläggets inställningssida kräver provkörning i Chrome och Canary |
 | 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Klar. `tests/test_store_v2.py`, 10 tester. En databas skapad med v1-koden gav samma kort, antal och kantvikter efter öppning |
 | 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Klar. `tests/test_purge.py`, 10 tester. Kortens livslängd (EPHEMERAL, 30 dagar) kommer med nivåerna i fas 4 |
-| 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Ej påbörjad. Utgångsläge efter 1d: 79 ms per händelse i början och 407 ms efter 300 händelser (133 ms i v1). Proveniensen skriver fler rader per händelse, och varje rad har i dag sin egen commit |
+| 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Pågår. Avbrottsgrinden är passerad (`tests/test_writer.py`, 7 tester): transaktion per händelse, delsteg per pipelinesteg, idempotens, policy mellan processer, PageRank ur intaget. Tidsmålet är inte nått: `tools/bench_ingest.py` ger 22 ms vid 100 kort, 30 ms vid 1 000 och 58 ms vid 5 000, och ett underhåll tar 21 s vid 5 000 kort. Kvar: färre sidskrivningar per händelse i kantlagret (ca 20 kantuppdateringar med slumpnycklar per händelse) och ett underhåll som bara räknar om det som ändrats |
 | 2 | Fångst: tillägg med vistelsetid, fönster, git, skalkrok, dokument, urklipp, `note`, sessioner, `install`, `doctor` | Varje händelsetyp kommer från sin källa; omstart ändrar ingen poäng | Ej påbörjad |
 | 3 | Livekontext: sammanslagna steg, hämtning, paket, räknare, inhägnad, `ask` med svar, dagslogg, episodsökning | Budget hålls mot riktig räknare; senaste steget alltid med; nonsensfråga ger noll kort | Ej påbörjad |
 | 4 | Konsolidering, kort, nivåer, poäng, graf, underhåll, digest, granskning | Skymt stannar EPHEMERAL; inget påstående utan källa | Ej påbörjad |
