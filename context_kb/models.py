@@ -109,6 +109,14 @@ class RawContextEvent(BaseModel):
     tags: List[str] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("timestamp")
+    @classmethod
+    def _normalize_timestamp(cls, v: datetime) -> datetime:
+        """Lagra alltid UTC. En tidsstämpel utan tidszon tolkas som UTC."""
+        if v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v.astimezone(timezone.utc)
+
     @field_validator("app_name")
     @classmethod
     def _normalize_app(cls, v: str) -> str:
