@@ -35,7 +35,9 @@ python -m context_kb audit-handoff architecture_plan.md --workspace context_stud
 # 6. Styr policy live (t.ex. slå på/av Chrome Canary Inkognito eller rensa retroaktivt)
 python -m context_kb policy list
 python -m context_kb policy toggle rule_chrome_canary_incognito --enable
-python -m context_kb policy purge
+python -m context_kb policy purge                      # allt som policyn nu blockerar, i alla lager
+python -m context_kb policy purge --text "hemligt ord"  # allt som innehåller texten
+python -m context_kb kb delete repo:owner/name         # ett kort med påståenden och kanter
 
 # 7. Kör hela den automatiserade testsviten
 python -m unittest discover -s tests -v

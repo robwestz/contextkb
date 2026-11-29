@@ -465,7 +465,6 @@ class KnowledgeDistillationStep(IngestStep):
             node.is_evergreen = node.usefulness.composite_score >= ctx.config.evergreen_threshold
             ctx.store.upsert_node(node)
 
-        ctx.store.mark_event_compacted(evt.event_id)
         ctx.touched_nodes = touched
 
         if ctx.memory_files.enabled:

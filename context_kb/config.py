@@ -67,6 +67,9 @@ class ContextEngineConfig(BaseSettings):
     evergreen_threshold: float = 0.72
     decay_half_life_days: float = 14.0
     raw_event_retention_days: int = 14
+    # Livslängd för övriga lager (docs/FORSLAG.md avsnitt 5). Brusepisoder följer raw_event_retention_days.
+    episode_retention_days: int = 90
+    resolved_debt_retention_days: int = 90
 
     # Kommunikationsskuld (10–15 %-regeln & handoff-grindar)
     assumed_foreign_agent_read_ratio: float = 0.15

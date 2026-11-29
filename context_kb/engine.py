@@ -9,7 +9,7 @@ import asyncio
 import os
 import secrets
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -61,6 +61,7 @@ class ContextEngine:
         # Ett lås för allt som rör motorn. HTTP-servern och watch-loopen delar det.
         self.lock = threading.RLock()
         self._api_token: Optional[str] = None
+        self.last_purge_report: Dict[str, int] = {}
         resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
         resolved_mem = memory_dir if memory_dir is not None else (
             None if resolved_db == ":memory:" else self.config.resolved_memory_dir()
@@ -123,21 +124,75 @@ class ContextEngine:
         self.policy.set_source_enabled(source_type, enabled)
         self.store.save_policy(self.policy)
 
-    def purge_matching_policy(self) -> int:
+    def purge_matching_policy(self, batch_size: int = 2000) -> int:
         """
-        Radera tidigare lagrade events som numera blockeras av aktiv policy.
+        Radera tidigare lagrade events som numera blockeras av aktiv policy, och allt som bara
+        vilade på dem. Returnerar antal raderade händelser; hela utfallet står i ``last_purge_report``.
 
         En regel som inte går att tolka stoppar rensningen innan något raderas: grinden avvisar
         då alla nya händelser, men lagrad data får aldrig raderas på grund av en trasig regel.
         """
-        blocked_ids: List[str] = []
-        for evt in self.store.get_all_events(limit=10000):
-            decision = self.policy.evaluate(evt)
-            if decision.matched_rule_id.startswith("rule_error:"):
-                raise ValueError(f"Rensningen avbröts utan att radera något. {decision.reason}")
-            if not decision.allowed:
-                blocked_ids.append(evt.event_id)
-        return self.store.delete_events(blocked_ids)
+        with self.lock:
+            blocked_ids: List[str] = []
+            for batch in self.store.iter_event_batches(batch_size):
+                for evt in batch:
+                    decision = self.policy.evaluate(evt)
+                    if decision.matched_rule_id.startswith("rule_error:"):
+                        raise ValueError(f"Rensningen avbröts utan att radera något. {decision.reason}")
+                    if not decision.allowed:
+                        blocked_ids.append(evt.event_id)
+            return self.purge_events(blocked_ids)["events"]
+
+    def purge_events(self, event_ids: Sequence[str]) -> Dict[str, int]:
+        """Radera händelser och allt som bara vilade på dem, i databas och minnesfiler."""
+        with self.lock:
+            return self._after_removal(self.store.purge_events(event_ids))
+
+    def purge_text(self, needle: str) -> Dict[str, int]:
+        """Radera allt som innehåller texten, i varje lager. Kräver minst tre tecken."""
+        with self.lock:
+            return self._after_removal(self.store.purge_text(needle))
+
+    def delete_card(self, canonical_key: str) -> Dict[str, int]:
+        """Ta bort ett kort med påståenden och kanter. Händelser och episoder ligger kvar till sin gräns."""
+        with self.lock:
+            self.store.last_purged_event_ids = []
+            return self._after_removal(self.store.delete_node(canonical_key))
+
+    def _after_removal(self, report: Dict[str, int]) -> Dict[str, int]:
+        """Städa det som härleds ur lagret: dagslogg, poäng, minnesfiler, FTS-index och WAL."""
+        report["shard_lines"] = self.memory_files.remove_events_from_shards(self.store.last_purged_event_ids)
+        self._rescore_all()
+        self._sync_memory_files()
+        self.store.compact_storage()
+        self.last_purge_report = dict(report)
+        return report
+
+    def _rescore_all(self, now: Optional[datetime] = None) -> int:
+        all_nodes = self.store.get_all_nodes()
+        cent = GraphCentralityCalculator.compute(
+            [n.node_id for n in all_nodes],
+            self.store.get_all_edge_tuples(),
+        )
+        for node in all_nodes:
+            deg = self.store.get_node_degree(node.node_id)
+            node.usefulness = self.scorer.score(
+                node, degree=deg, centrality=cent.get(node.node_id, 0.0), now=now or utc_now()
+            )
+            node.is_evergreen = node.usefulness.composite_score >= self.config.evergreen_threshold
+            self.store.upsert_node(node)
+        return len(all_nodes)
+
+    def _sync_memory_files(self) -> None:
+        if not self.memory_files.enabled:
+            return
+        self.memory_files.sync_present_context(
+            self.store.get_recent_episodes(minutes=self.config.present_window_minutes),
+            self.config.present_window_minutes,
+        )
+        self.memory_files.sync_evergreen_kb(
+            self.store.get_top_nodes(limit=25, min_usefulness=self.config.canonical_threshold)
+        )
 
     # -- Åtkomst --
 
@@ -223,30 +278,29 @@ class ContextEngine:
         return self.scorer.explain(node)
 
     def maintain(self, reference_time: Optional[datetime] = None) -> Dict[str, Any]:
-        now = reference_time or utc_now()
-        all_nodes = self.store.get_all_nodes()
-        cent = GraphCentralityCalculator.compute(
-            [n.node_id for n in all_nodes],
-            self.store.get_all_edge_tuples(),
-        )
-        for node in all_nodes:
-            deg = self.store.get_node_degree(node.node_id)
-            node.usefulness = self.scorer.score(
-                node, degree=deg, centrality=cent.get(node.node_id, 0.0), now=now
+        """
+        Underhåll: räkna om poäng, tillämpa livslängd per lager, synka minnesfiler och städa lagringen.
+        """
+        with self.lock:
+            now = reference_time or utc_now()
+            recalculated = self._rescore_all(now)
+            retention = self.store.apply_retention(
+                now,
+                event_days=self.config.raw_event_retention_days,
+                episode_days=self.config.episode_retention_days,
+                debt_days=self.config.resolved_debt_retention_days,
             )
-            node.is_evergreen = node.usefulness.composite_score >= self.config.evergreen_threshold
-            self.store.upsert_node(node)
-
-        pruned = self.store.compact_old_events(self.config.raw_event_retention_days, reference_time=now)
-        if self.memory_files.enabled:
-            self.memory_files.sync_evergreen_kb(
-                self.store.get_top_nodes(limit=25, min_usefulness=self.config.canonical_threshold)
-            )
-        return {
-            "nodes_recalculated": len(all_nodes),
-            "raw_events_pruned": pruned,
-            "stats": self.store.get_stats(),
-        }
+            retention["shard_lines"] = self.memory_files.remove_events_from_shards(self.store.last_purged_event_ids)
+            cutoff_date = (now - timedelta(days=self.config.raw_event_retention_days)).strftime("%Y-%m-%d")
+            retention["shard_files"] = self.memory_files.prune_shards(cutoff_date)
+            self._sync_memory_files()
+            self.store.compact_storage()
+            return {
+                "nodes_recalculated": recalculated,
+                "raw_events_pruned": retention["events_deleted"] + retention["noise_events"],
+                "retention": retention,
+                "stats": self.store.get_stats(),
+            }
 
     # -- Kommunikationsskuld & Handoff --
 

@@ -150,6 +150,10 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 
 Schemaversionen ligger i `PRAGMA user_version`. Databasen körs med `secure_delete` påslaget, även i FTS5, och WAL trunkeras efter rensning.
 
+Fram till fas 4 räknas händelsernas 14 dagar från händelsens tidpunkt, och brus avgörs per episod: en episod utan entiteter är brus. Från fas 4 räknas dagarna från konsolideringen och brus avgörs per tråd. Kortens egen livslängd kommer med nivåerna i fas 4.
+
+Rensning finns i tre former. `policy purge` tar bort allt som den aktiva policyn blockerar. `policy purge --text` tar bort allt som innehåller en text på minst tre tecken, även äldre material utan källa. `kb delete` tar bort ett kort med påståenden och kanter, medan händelser och episoder ligger kvar till sin gräns. Varje rensning sker i en transaktion och följs av omräknade poäng, omskrivna minnesfiler, städade FTS-index och trunkerad WAL.
+
 En tabell läggs till av migreringen i den fas där dess källa byggs. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
 
 Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
@@ -324,7 +328,7 @@ Varje rad avslutas med gröna tester och en commit. Siffror märkta "förslag" �
 | 1a | Grind: avbryter vid fel, maskerar alla fält, validerar regler, UTC | Kanarie i valfritt fält når aldrig disk; trasig regel ger avslag | Klar. `tests/test_gate.py`, 15 tester |
 | 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Klar. `tests/test_http_access.py`, 12 tester. Tilläggets inställningssida kräver provkörning i Chrome och Canary |
 | 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Klar. `tests/test_store_v2.py`, 10 tester. En databas skapad med v1-koden gav samma kort, antal och kantvikter efter öppning |
-| 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Ej påbörjad |
+| 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Klar. `tests/test_purge.py`, 10 tester. Kortens livslängd (EPHEMERAL, 30 dagar) kommer med nivåerna i fas 4 |
 | 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Ej påbörjad |
 | 2 | Fångst: tillägg med vistelsetid, fönster, git, skalkrok, dokument, urklipp, `note`, sessioner, `install`, `doctor` | Varje händelsetyp kommer från sin källa; omstart ändrar ingen poäng | Ej påbörjad |
 | 3 | Livekontext: sammanslagna steg, hämtning, paket, räknare, inhägnad, `ask` med svar, dagslogg, episodsökning | Budget hålls mot riktig räknare; senaste steget alltid med; nonsensfråga ger noll kort | Ej påbörjad |

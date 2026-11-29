@@ -16,7 +16,8 @@ Endpoints:
   GET  /policy         -> UI-redo JSON-schema över alla regler och källor
   POST /policy/toggle  -> Slå på/av regel eller datakälla
   POST /policy/rule    -> Lägg till ny CaptureRule (ogiltiga mönster avvisas)
-  POST /policy/purge   -> Rensa retroaktivt redan lagrade blockerade händelser
+  POST /policy/purge   -> Rensa retroaktivt det som blockeras, i alla lager. Med {"text": "..."}: allt som innehåller texten
+  POST /kb/delete      -> Ta bort ett kort med påståenden och kanter
   POST /ingest         -> Ta emot RawContextEvent i realtid
   POST /assemble       -> Montera tokenbudgeterat ContextPacket för valt läge
   GET  /kb/search?q=.. -> FTS5-sökning i kunskapsbasen
@@ -232,8 +233,15 @@ def create_http_server(
                         self._send_json(200, {"added": rule.rule_id, "policy": engine.policy.to_ui_schema()})
 
                     elif path == "/policy/purge":
-                        deleted = engine.purge_matching_policy()
-                        self._send_json(200, {"purged_events": deleted})
+                        if body.get("text"):
+                            deleted = engine.purge_text(str(body["text"]))["events"]
+                        else:
+                            deleted = engine.purge_matching_policy()
+                        self._send_json(200, {"purged_events": deleted, "report": engine.last_purge_report})
+
+                    elif path == "/kb/delete":
+                        report = engine.delete_card(str(body["canonical_key"]))
+                        self._send_json(200 if report["nodes"] == 1 else 404, {"deleted": report["nodes"] == 1, "report": report})
 
                     elif path == "/kb/feedback":
                         node = engine.record_feedback(

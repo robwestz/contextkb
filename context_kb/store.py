@@ -11,9 +11,11 @@ samma databas + samma fråga alltid ger exakt samma resultat.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -33,6 +35,7 @@ from .models import (
     RawContextEvent,
     UsefulnessBreakdown,
     VerificationStatus,
+    estimate_tokens,
     utc_now,
 )
 from .policy import CapturePolicy
@@ -58,6 +61,17 @@ def extract_search_tokens(query: str) -> List[str]:
         parts = [p for p in re.split(r"[/._-]+", cleaned) if len(p) >= 2 and p not in STOPWORDS]
         tokens.extend(parts or [cleaned])
     return list(dict.fromkeys(tokens))[:12]
+
+
+def _transactional(func):
+    """Kör metoden i lagrets transaktion: allt eller inget, även när den anropar andra skrivande metoder."""
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._transaction():
+            return func(self, *args, **kwargs)
+
+    return wrapper
 
 
 class SQLiteContextKnowledgeStore:
@@ -190,11 +204,23 @@ class SQLiteContextKnowledgeStore:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # Händelserna som den senaste rensningen tog bort (för städning av dagsloggen).
+        self.last_purged_event_ids: List[str] = []
+        self._tx_depth = 0
         try:
             self._init_schema()
         except Exception:
             self._conn.close()  # lämna aldrig filen låst när en migrering misslyckas
             raise
+        # Raderat innehåll skrivs över med nollor, även i FTS-indexen (M2).
+        self._conn.execute("PRAGMA secure_delete = ON")
+        self.fts_secure_delete = True
+        for table in ("fts_nodes", "fts_episodes"):
+            try:
+                self._conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1)")
+            except sqlite3.OperationalError:  # SQLite äldre än 3.42: compact_storage() städar indexet i stället
+                self.fts_secure_delete = False
+        self._conn.commit()
 
     def _init_schema(self) -> None:
         """Skapa en ny databas i aktuell version, eller lyft en äldre dit."""
@@ -215,6 +241,29 @@ class SQLiteContextKnowledgeStore:
         self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._conn.commit()
 
+    @contextmanager
+    def _transaction(self):
+        """
+        Återinträdbar transaktion. Bara det yttersta blocket gör commit eller rollback, så en
+        sammansatt operation (t.ex. en rensning) antingen genomförs helt eller inte alls.
+        """
+        self._tx_depth += 1
+        try:
+            yield
+        except BaseException:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self._conn.rollback()
+            raise
+        else:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self._conn.commit()
+
+    def transaction(self):
+        """Publik variant för anropare som vill samla flera skrivningar i en transaktion."""
+        return self._transaction()
+
     def schema_version(self) -> int:
         return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
@@ -224,7 +273,7 @@ class SQLiteContextKnowledgeStore:
     # -- Policy --
 
     def save_policy(self, policy: CapturePolicy) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO capture_policy_state (policy_key, policy_json, updated_at)
@@ -246,7 +295,7 @@ class SQLiteContextKnowledgeStore:
 
     @ResilienceGuard.retry_sync(max_tries=3)
     def save_event(self, event: RawContextEvent) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO events (
@@ -288,29 +337,24 @@ class SQLiteContextKnowledgeStore:
         ).fetchall()
         return [self._row_to_event(r) for r in reversed(rows)]
 
-    def delete_events(self, event_ids: Sequence[str]) -> int:
-        if not event_ids:
-            return 0
-        placeholders = ",".join("?" for _ in event_ids)
-        with self._conn:
-            cur = self._conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", list(event_ids))
-            return cur.rowcount
-
-    def mark_event_compacted(self, event_id: str) -> None:
-        with self._conn:
-            self._conn.execute("UPDATE events SET compacted = 1 WHERE event_id = ?", (event_id,))
-
-    def compact_old_events(self, retention_days: int, reference_time: Optional[datetime] = None) -> int:
-        cutoff = ((reference_time or utc_now()) - timedelta(days=retention_days)).isoformat()
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM events WHERE timestamp < ? AND compacted = 1", (cutoff,))
-            return cur.rowcount
+    def iter_event_batches(self, batch_size: int = 2000):
+        """Alla lagrade händelser, äldst först, i omgångar. Ingen övre gräns."""
+        last_ts, last_id = "", ""
+        while True:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE (timestamp, event_id) > (?, ?) ORDER BY timestamp ASC, event_id ASC LIMIT ?",
+                (last_ts, last_id, batch_size),
+            ).fetchall()
+            if not rows:
+                return
+            yield [self._row_to_event(r) for r in rows]
+            last_ts, last_id = rows[-1]["timestamp"], rows[-1]["event_id"]
 
     # -- Episodes --
 
     @ResilienceGuard.retry_sync(max_tries=3)
     def upsert_episode(self, episode: Episode) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO episodes (
@@ -318,6 +362,7 @@ class SQLiteContextKnowledgeStore:
                     apps_json, entities_json, compact_summary, token_estimate
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
+                    started_at = excluded.started_at,
                     updated_at = excluded.updated_at,
                     title = excluded.title,
                     apps_json = excluded.apps_json,
@@ -485,7 +530,7 @@ class SQLiteContextKnowledgeStore:
 
     @ResilienceGuard.retry_sync(max_tries=3)
     def upsert_node(self, node: KnowledgeNode) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO knowledge_nodes (
@@ -550,7 +595,7 @@ class SQLiteContextKnowledgeStore:
     def bump_retrieval_hits(self, node_ids: Sequence[str]) -> None:
         if not node_ids:
             return
-        with self._conn:
+        with self._transaction():
             for nid in sorted(set(node_ids)):
                 self._conn.execute(
                     "UPDATE knowledge_nodes SET retrieval_hits = retrieval_hits + 1 WHERE node_id = ?",
@@ -561,7 +606,7 @@ class SQLiteContextKnowledgeStore:
     def upsert_edge(self, edge: KnowledgeEdge) -> None:
         if not edge.evidence_event_ids:
             raise ValueError("En kant måste peka på minst en källhändelse (evidence_event_ids).")
-        with self._conn:
+        with self._transaction():
             existing = self._conn.execute(
                 """
                 SELECT edge_id FROM knowledge_edges
@@ -678,7 +723,7 @@ class SQLiteContextKnowledgeStore:
 
     @ResilienceGuard.retry_sync(max_tries=3)
     def save_comm_debt(self, record: CommunicationDebtRecord) -> None:
-        with self._conn:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO communication_debt (
@@ -715,7 +760,7 @@ class SQLiteContextKnowledgeStore:
         if not debt_ids:
             return 0
         ph = ",".join("?" for _ in debt_ids)
-        with self._conn:
+        with self._transaction():
             cur = self._conn.execute(
                 f"UPDATE communication_debt SET resolved = 1 WHERE debt_id IN ({ph})",
                 list(debt_ids),
@@ -738,6 +783,318 @@ class SQLiteContextKnowledgeStore:
                 (limit,),
             ).fetchall()
         return [self._row_to_debt(r) for r in rows]
+
+    # -- Rensning i kaskad och livslängd (M2 i docs/FORSLAG.md) --
+
+    @staticmethod
+    def _chunks(items: Sequence[str], size: int = 400):
+        for start in range(0, len(items), size):
+            yield list(items[start : start + size])
+
+    def _delete_steps(self, step_ids: Sequence[str], report: Dict[str, int]) -> List[str]:
+        """Ta bort steg med sina händelsekopplingar. Returnerar berörda episoder."""
+        episode_ids: List[str] = []
+        for chunk in self._chunks(list(step_ids)):
+            ph = ",".join("?" for _ in chunk)
+            episode_ids += [
+                r[0]
+                for r in self._conn.execute(f"SELECT DISTINCT episode_id FROM episode_steps WHERE step_id IN ({ph})", chunk)
+            ]
+            self._conn.execute(f"DELETE FROM step_events WHERE step_id IN ({ph})", chunk)
+            report["steps"] += self._conn.execute(f"DELETE FROM episode_steps WHERE step_id IN ({ph})", chunk).rowcount
+        return sorted(set(episode_ids))
+
+    def _delete_episode_rows(self, episode_id: str) -> None:
+        self._conn.execute(
+            "DELETE FROM step_events WHERE step_id IN (SELECT step_id FROM episode_steps WHERE episode_id = ?)", (episode_id,)
+        )
+        self._conn.execute("DELETE FROM episode_steps WHERE episode_id = ?", (episode_id,))
+        self._conn.execute("DELETE FROM fts_episodes WHERE episode_id = ?", (episode_id,))
+        self._conn.execute("DELETE FROM episodes WHERE episode_id = ?", (episode_id,))
+
+    def _refresh_episodes(self, episode_ids: Sequence[str], report: Dict[str, int]) -> None:
+        """Räkna om titel, appar, entiteter och text ur de steg som finns kvar. Tom episod tas bort."""
+        for episode_id in episode_ids:
+            row = self._conn.execute("SELECT * FROM episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            if row is None:
+                continue
+            episode = self._row_to_episode(row)
+            if not episode.steps:
+                self._delete_episode_rows(episode_id)
+                report["episodes"] += 1
+                continue
+            episode.apps_involved = list(dict.fromkeys(s.app_name for s in episode.steps))
+            if any(s.entities is None for s in episode.steps):
+                episode.entities = []  # okänt ursprung (v1-steg): hellre inga entiteter än rensade
+            else:
+                episode.entities = list(dict.fromkeys(e for s in episode.steps for e in (s.entities or [])))
+            episode.title = (
+                " → ".join(episode.entities[:3]) if episode.entities else f"Arbetsflöde i {episode.apps_involved[0]}"
+            )
+            episode.started_at = episode.steps[0].timestamp
+            episode.updated_at = episode.steps[-1].timestamp
+            episode.compact_summary = episode.render_compact()
+            episode.token_estimate = estimate_tokens(episode.compact_summary)
+            self.upsert_episode(episode)
+
+    def _delete_node_rows(self, node_id: str, report: Dict[str, int]) -> None:
+        edge_ids = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT edge_id FROM knowledge_edges WHERE source_node_id = ? OR target_node_id = ?", (node_id, node_id)
+            )
+        ]
+        for chunk in self._chunks(edge_ids):
+            ph = ",".join("?" for _ in chunk)
+            self._conn.execute(f"DELETE FROM edge_sources WHERE edge_id IN ({ph})", chunk)
+            report["edges"] += self._conn.execute(f"DELETE FROM knowledge_edges WHERE edge_id IN ({ph})", chunk).rowcount
+        self._conn.execute(
+            "DELETE FROM claim_sources WHERE claim_id IN (SELECT claim_id FROM claims WHERE node_id = ?)", (node_id,)
+        )
+        report["claims"] += self._conn.execute("DELETE FROM claims WHERE node_id = ?", (node_id,)).rowcount
+        self._conn.execute("DELETE FROM fts_nodes WHERE node_id = ?", (node_id,))
+        self._conn.execute("DELETE FROM knowledge_nodes WHERE node_id = ?", (node_id,))
+        report["nodes"] += 1
+
+    def _refresh_nodes(self, node_hits: Dict[str, Tuple[int, int]], report: Dict[str, int]) -> None:
+        """
+        Uppdatera kort som förlorat påståenden. ``node_hits`` anger per kort hur många rensade
+        händelser (och hur många handlingar bland dem) som var källor. Kort utan påståenden tas bort.
+        """
+        for node_id, (purged_events, purged_actions) in sorted(node_hits.items()):
+            row = self._conn.execute("SELECT * FROM knowledge_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if row is None:
+                continue
+            node = self._row_to_node(row)
+            if not node.claims:
+                self._delete_node_rows(node_id, report)
+                continue
+            remaining = self._conn.execute(
+                """
+                SELECT e.app_name, e.session_id FROM events e
+                WHERE e.event_id IN (
+                    SELECT cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id WHERE c.node_id = ?
+                )
+                ORDER BY e.timestamp ASC, e.event_id ASC
+                """,
+                (node_id,),
+            ).fetchall()
+            if remaining:
+                node.sources_seen = list(dict.fromkeys(r["app_name"] for r in remaining))
+                node.sessions_seen = list(dict.fromkeys(r["session_id"] for r in remaining))
+            node.occurrence_count = max(1, node.occurrence_count - purged_events)
+            node.decision_mentions = max(0, node.decision_mentions - purged_actions)
+            self.upsert_node(node)
+
+    @_transactional
+    def purge_events(self, event_ids: Sequence[str]) -> Dict[str, int]:
+        """
+        Radera händelser och allt som bara vilade på dem: steg, episoder, påståenden, kort, kanter
+        och skulder. Ett steg försvinner om någon av dess händelser rensas; ett påstående, ett kort
+        eller en kant försvinner när sista källan gör det.
+
+        Allt sker i en transaktion. En avbruten rensning lämnar lagret som det var, och kan köras om.
+        """
+        report = {"events": 0, "steps": 0, "episodes": 0, "claims": 0, "nodes": 0, "edges": 0, "debts": 0}
+        ids = list(dict.fromkeys(event_ids))
+        self.last_purged_event_ids = ids
+        if not ids:
+            return report
+        conn = self._conn
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _purge (event_id TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM _purge")
+        conn.executemany("INSERT OR IGNORE INTO _purge (event_id) VALUES (?)", [(i,) for i in ids])
+        in_purge = "(SELECT event_id FROM _purge)"
+
+        # 1. Episodsteg
+        step_ids = [r[0] for r in conn.execute(f"SELECT DISTINCT step_id FROM step_events WHERE event_id IN {in_purge}")]
+        self._refresh_episodes(self._delete_steps(step_ids, report), report)
+
+        # 2. Påståenden och kort
+        node_hits = {
+            r["node_id"]: (int(r["n"]), int(r["actions"]))
+            for r in conn.execute(
+                f"""
+                SELECT c.node_id,
+                       COUNT(DISTINCT cs.event_id) AS n,
+                       COUNT(DISTINCT CASE WHEN c.kind IN ('status', 'decision', 'outcome') THEN cs.event_id END) AS actions
+                FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id
+                WHERE cs.event_id IN {in_purge}
+                GROUP BY c.node_id
+                """
+            ).fetchall()
+        }
+        conn.execute(f"DELETE FROM claim_sources WHERE event_id IN {in_purge}")
+        report["claims"] += conn.execute(
+            "DELETE FROM claims WHERE claim_id NOT IN (SELECT claim_id FROM claim_sources)"
+        ).rowcount
+        self._refresh_nodes(node_hits, report)
+
+        # 3. Kanter
+        edge_ids = [r[0] for r in conn.execute(f"SELECT DISTINCT edge_id FROM edge_sources WHERE event_id IN {in_purge}")]
+        conn.execute(f"DELETE FROM edge_sources WHERE event_id IN {in_purge}")
+        report["edges"] += conn.execute(
+            "DELETE FROM knowledge_edges WHERE edge_id NOT IN (SELECT edge_id FROM edge_sources)"
+        ).rowcount
+        for chunk in self._chunks(edge_ids):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"UPDATE knowledge_edges SET weight = (SELECT COALESCE(SUM(s.weight), 0) FROM edge_sources s "
+                f"WHERE s.edge_id = knowledge_edges.edge_id) WHERE edge_id IN ({ph})",
+                chunk,
+            )
+
+        # 4. Skulder som härleddes ur händelserna
+        report["debts"] += conn.execute(f"DELETE FROM communication_debt WHERE source_event_id IN {in_purge}").rowcount
+
+        # 5. Händelserna sist
+        report["events"] += conn.execute(f"DELETE FROM events WHERE event_id IN {in_purge}").rowcount
+        return report
+
+    @_transactional
+    def purge_text(self, needle: str) -> Dict[str, int]:
+        """
+        Radera allt som innehåller ``needle`` (minst tre tecken; a–z jämförs utan skiftläge), i varje
+        lager. Händelser som bär texten rensas i kaskad; äldre material utan källhändelse tas bort direkt.
+        """
+        text = needle.strip()
+        if len(text) < 3:
+            raise ValueError("Fritextrensning kräver minst tre tecken.")
+        conn = self._conn
+        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+        def where(*cols: str) -> str:
+            return " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols)
+
+        def ids(sql: str, n: int) -> List[str]:
+            return [r[0] for r in conn.execute(sql, [like] * n).fetchall() if r[0]]
+
+        step_join = "FROM step_events se JOIN episode_steps s ON s.step_id = se.step_id"
+        claim_where = where("c.text")
+        node_where = where("n.title", "n.canonical_key")
+        event_ids = set(
+            ids(
+                "SELECT event_id FROM events WHERE "
+                + where("content", "window_title", "url", "workspace", "profile_name", "tags_json", "metadata_json"),
+                7,
+            )
+        )
+        event_ids |= set(ids(f"SELECT se.event_id {step_join} WHERE " + where("s.detail", "s.heading", "s.url", "s.entities_json"), 4))
+        event_ids |= set(
+            ids(
+                f"SELECT se.event_id {step_join} JOIN episodes ep ON ep.episode_id = s.episode_id WHERE "
+                + where("ep.title", "ep.entities_json"),
+                2,
+            )
+        )
+        event_ids |= set(ids(f"SELECT cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id WHERE {claim_where}", 1))
+        event_ids |= set(
+            ids(
+                "SELECT cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id "
+                f"JOIN knowledge_nodes n ON n.node_id = c.node_id WHERE {node_where}",
+                2,
+            )
+        )
+        report = self.purge_events(sorted(i for i in event_ids if not i.startswith("legacy:")))
+
+        # Det som inte hängde på en lagrad händelse (äldre material) tas bort direkt.
+        leftover_nodes = ids(f"SELECT n.node_id FROM knowledge_nodes n WHERE {node_where}", 2)
+        for node_id in leftover_nodes:
+            self._delete_node_rows(node_id, report)
+        leftover_claims = conn.execute(f"SELECT c.claim_id, c.node_id FROM claims c WHERE {claim_where}", [like]).fetchall()
+        for chunk in self._chunks([r["claim_id"] for r in leftover_claims]):
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM claim_sources WHERE claim_id IN ({ph})", chunk)
+            report["claims"] += conn.execute(f"DELETE FROM claims WHERE claim_id IN ({ph})", chunk).rowcount
+        self._refresh_nodes({r["node_id"]: (0, 0) for r in leftover_claims}, report)
+        leftover_steps = ids(
+            "SELECT s.step_id FROM episode_steps s JOIN episodes ep ON ep.episode_id = s.episode_id WHERE "
+            + where("s.detail", "s.heading", "s.url", "s.entities_json", "ep.title", "ep.entities_json"),
+            6,
+        )
+        self._refresh_episodes(self._delete_steps(leftover_steps, report), report)
+        report["debts"] += conn.execute(
+            "DELETE FROM communication_debt WHERE " + where("artifact_ref", "workspace"), [like] * 2
+        ).rowcount
+        return report
+
+    @_transactional
+    def delete_node(self, canonical_key: str) -> Dict[str, int]:
+        """Ta bort ett kort med påståenden och kanter. Händelser och episoder ligger kvar till sin gräns."""
+        report = {"events": 0, "steps": 0, "episodes": 0, "claims": 0, "nodes": 0, "edges": 0, "debts": 0}
+        row = self._conn.execute("SELECT node_id FROM knowledge_nodes WHERE canonical_key = ?", (canonical_key,)).fetchone()
+        if row is not None:
+            self._delete_node_rows(row["node_id"], report)
+        return report
+
+    @_transactional
+    def apply_retention(
+        self,
+        now: datetime,
+        event_days: int,
+        episode_days: int,
+        debt_days: int,
+    ) -> Dict[str, int]:
+        """
+        Livslängd per lager:
+          - Brusepisoder (utan entiteter) äldre än ``event_days``: händelserna rensas i kaskad.
+          - Övriga episoder äldre än ``episode_days`` tas bort.
+          - Händelser äldre än ``event_days``: raderas om inget pekar på dem, annars töms innehållet.
+            Fälten som regler matchar på ligger kvar så att retroaktiv rensning fungerar.
+          - Lösta skulder äldre än ``debt_days`` tas bort.
+        """
+        conn = self._conn
+        event_cutoff = (now - timedelta(days=event_days)).isoformat()
+        episode_cutoff = (now - timedelta(days=episode_days)).isoformat()
+        debt_cutoff = (now - timedelta(days=debt_days)).isoformat()
+        report = {"noise_events": 0, "noise_episodes": 0, "episodes": 0, "events_deleted": 0, "events_emptied": 0, "debts": 0}
+
+        noise_events = [
+            r[0]
+            for r in conn.execute(
+                """
+                SELECT se.event_id FROM step_events se
+                JOIN episode_steps s ON s.step_id = se.step_id
+                JOIN episodes ep ON ep.episode_id = s.episode_id
+                WHERE ep.entities_json = '[]' AND ep.updated_at < ?
+                  AND se.event_id NOT IN (
+                      SELECT source_event_id FROM communication_debt WHERE source_event_id IS NOT NULL AND resolved = 0
+                  )
+                """,
+                (event_cutoff,),
+            ).fetchall()
+        ]
+        purged = self.purge_events(noise_events)
+        report["noise_events"], report["noise_episodes"] = purged["events"], purged["episodes"]
+
+        for row in conn.execute("SELECT episode_id FROM episodes WHERE updated_at < ?", (episode_cutoff,)).fetchall():
+            self._delete_episode_rows(row["episode_id"])
+            report["episodes"] += 1
+
+        referenced = (
+            "(SELECT event_id FROM step_events UNION SELECT event_id FROM claim_sources "
+            "UNION SELECT event_id FROM edge_sources "
+            "UNION SELECT source_event_id FROM communication_debt WHERE source_event_id IS NOT NULL)"
+        )
+        report["events_deleted"] = conn.execute(
+            f"DELETE FROM events WHERE timestamp < ? AND event_id NOT IN {referenced}", (event_cutoff,)
+        ).rowcount
+        report["events_emptied"] = conn.execute(
+            "UPDATE events SET content = '', tags_json = '[]', metadata_json = '{}', compacted = 1 "
+            "WHERE timestamp < ? AND compacted = 0",
+            (event_cutoff,),
+        ).rowcount
+        report["debts"] = conn.execute(
+            "DELETE FROM communication_debt WHERE resolved = 1 AND created_at < ?", (debt_cutoff,)
+        ).rowcount
+        return report
+
+    def compact_storage(self) -> None:
+        """Städa FTS-indexen och trunkera WAL så att raderat innehåll inte finns kvar i någon fil."""
+        for table in ("fts_nodes", "fts_episodes"):
+            self._conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+        self._conn.commit()
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     # -- Stats & Mappers --
 

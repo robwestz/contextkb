@@ -11,6 +11,7 @@ Håller kontexten fysiskt överskådlig och tokeneffektiv:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -27,6 +28,49 @@ class MemoryFileManager:
     @property
     def enabled(self) -> bool:
         return self.base_dir is not None
+
+    @staticmethod
+    def _atomic_write(target: Path, text: str) -> None:
+        """Skriv till en tillfällig fil och byt namn, så att en läsare aldrig ser en halv fil."""
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, target)
+
+    def remove_events_from_shards(self, event_ids: Sequence[str]) -> int:
+        """Ta bort rensade händelsers rader ur dagsloggen. Returnerar antal borttagna rader."""
+        if self.base_dir is None or not event_ids:
+            return 0
+        wanted = set(event_ids)
+        removed = 0
+        for shard in sorted((self.base_dir / "shards").glob("*.jsonl")):
+            lines = shard.read_text(encoding="utf-8").splitlines()
+            kept = []
+            for line in lines:
+                try:
+                    if json.loads(line).get("id") in wanted:
+                        removed += 1
+                        continue
+                except ValueError:
+                    pass
+                kept.append(line)
+            if len(kept) == len(lines):
+                continue
+            if kept:
+                self._atomic_write(shard, "\n".join(kept) + "\n")
+            else:
+                shard.unlink()
+        return removed
+
+    def prune_shards(self, before_date: str) -> int:
+        """Ta bort dagsloggens filer för datum före ``before_date`` (ÅÅÅÅ-MM-DD). Returnerar antal filer."""
+        if self.base_dir is None:
+            return 0
+        removed = 0
+        for shard in sorted((self.base_dir / "shards").glob("*.jsonl")):
+            if shard.name[:10] < before_date:
+                shard.unlink()
+                removed += 1
+        return removed
 
     def append_event_to_shard(self, event: RawContextEvent) -> Optional[Path]:
         if self.base_dir is None:
@@ -73,7 +117,7 @@ class MemoryFileManager:
             f"_Uppdaterad: {utc_now().isoformat()}_\n",
         ]
         body = [ep.compact_summary for ep in episodes] if episodes else ["_Ingen aktiv presens-episod ännu._"]
-        target.write_text("\n\n".join(header + body) + "\n", encoding="utf-8")
+        self._atomic_write(target, "\n\n".join(header + body) + "\n")
         return target
 
     def sync_evergreen_kb(self, nodes: Sequence[KnowledgeNode]) -> Optional[Path]:
@@ -96,5 +140,5 @@ class MemoryFileManager:
                 lines.append(f"  - Sammanfattning: {n.summary}")
             if n.related_urls:
                 lines.append(f"  - URL: {n.related_urls[0]}")
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._atomic_write(target, "\n".join(lines) + "\n")
         return target

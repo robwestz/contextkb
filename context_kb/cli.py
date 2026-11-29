@@ -118,7 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_padd.add_argument("--title-pattern", default=None)
     p_padd.add_argument("--incognito-only", action="store_true")
     p_padd.add_argument("--priority", type=int, default=30)
-    pol_sub.add_parser("purge", help="Radera retroaktivt lagrade händelser som numera blockeras")
+    p_ppurge = pol_sub.add_parser(
+        "purge", help="Radera retroaktivt det som numera blockeras, i alla lager (händelser, episoder, kort, kanter, filer)"
+    )
+    p_ppurge.add_argument("--text", default=None, help="Radera i stället allt som innehåller den här texten (minst tre tecken)")
 
     # kb
     p_kb = sub.add_parser("kb", help="Sök, granska, ge feedback och underhåll kunskapsbasen")
@@ -134,7 +137,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_kbfb.add_argument("canonical_key")
     p_kbfb.add_argument("--unhelpful", action="store_true")
     p_kbfb.add_argument("--confirm", action="store_true")
-    kb_sub.add_parser("maintain", help="Kör PageRank, avklingning och loggkompaktering")
+    kb_sub.add_parser("maintain", help="Kör PageRank, avklingning och livslängd per lager")
+    p_kbdel = kb_sub.add_parser("delete", help="Ta bort ett kort med påståenden och kanter (händelser ligger kvar till sin gräns)")
+    p_kbdel.add_argument("canonical_key")
 
     # mode
     p_mode = sub.add_parser("mode", help="Visa registrerade användningssätt")
@@ -272,11 +277,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps({"added": rule.rule_id}, indent=2))
             elif args.policy_cmd == "purge":
                 try:
-                    purged = engine.purge_matching_policy()
+                    if args.text:
+                        purged = engine.purge_text(args.text)["events"]
+                    else:
+                        purged = engine.purge_matching_policy()
                 except ValueError as exc:
                     print(str(exc), file=sys.stderr)
                     return 1
-                print(json.dumps({"purged_events": purged}, indent=2))
+                print(json.dumps({"purged_events": purged, "report": engine.last_purge_report}, indent=2))
             return 0
 
         if args.command == "kb":
@@ -305,6 +313,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.kb_cmd == "maintain":
                 res = engine.maintain()
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.kb_cmd == "delete":
+                report = engine.delete_card(args.canonical_key)
+                print(json.dumps({"deleted": report["nodes"] == 1, "report": report}, indent=2))
+                return 0 if report["nodes"] == 1 else 1
             return 0
 
         if args.command == "mode":
