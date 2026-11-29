@@ -6,6 +6,9 @@ ContextEngine — sammanhållen huvudfasad för hela kontextdatabasen och kunska
 from __future__ import annotations
 
 import asyncio
+import os
+import secrets
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -31,10 +34,11 @@ from .pipeline import (
     DeduplicateStep,
     EntityAndSignalExtractionStep,
     EpisodeSegmentationStep,
+    GateStep,
     IngestPipelineContext,
     IngestPipelineResult,
     KnowledgeDistillationStep,
-    PolicyFilterStep,
+    PersistEventStep,
 )
 from .policy import CapturePolicy, CaptureRule
 from .registry import ContextServiceRegistry
@@ -54,6 +58,9 @@ class ContextEngine:
         siex_extractor: Optional[Any] = None,
     ) -> None:
         self.config = config or get_config()
+        # Ett lås för allt som rör motorn. HTTP-servern och watch-loopen delar det.
+        self.lock = threading.RLock()
+        self._api_token: Optional[str] = None
         resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
         resolved_mem = memory_dir if memory_dir is not None else (
             None if resolved_db == ":memory:" else self.config.resolved_memory_dir()
@@ -71,12 +78,15 @@ class ContextEngine:
         self.policy = policy or stored_policy or CapturePolicy.default_policy(
             drop_incognito=self.config.drop_incognito_by_default
         )
+        self.policy.upgrade_defaults()
         self.store.save_policy(self.policy)
 
+        # Grinden står först: inget steg läser eller skriver lagret före policy och maskering.
         self.pipeline = (
             ContextPipeline("context-kb-v1")
+            .add_step(GateStep())
             .add_step(DeduplicateStep())
-            .add_step(PolicyFilterStep())
+            .add_step(PersistEventStep())
             .add_step(EntityAndSignalExtractionStep(siex_extractor=siex_extractor))
             .add_step(EpisodeSegmentationStep())
             .add_step(KnowledgeDistillationStep())
@@ -93,6 +103,7 @@ class ContextEngine:
     # -- Policy / UI-styrning --
 
     def add_capture_rule(self, rule: CaptureRule) -> None:
+        """Lägg till eller ersätt en regel. Kastar ValueError om ett mönster inte går att kompilera."""
         self.policy.upsert_rule(rule)
         self.store.save_policy(self.policy)
 
@@ -113,13 +124,38 @@ class ContextEngine:
         self.store.save_policy(self.policy)
 
     def purge_matching_policy(self) -> int:
-        """Radera tidigare lagrade events som numera blockeras av aktiv policy."""
-        blocked_ids = [
-            evt.event_id
-            for evt in self.store.get_all_events(limit=10000)
-            if not self.policy.evaluate(evt).allowed
-        ]
+        """
+        Radera tidigare lagrade events som numera blockeras av aktiv policy.
+
+        En regel som inte går att tolka stoppar rensningen innan något raderas: grinden avvisar
+        då alla nya händelser, men lagrad data får aldrig raderas på grund av en trasig regel.
+        """
+        blocked_ids: List[str] = []
+        for evt in self.store.get_all_events(limit=10000):
+            decision = self.policy.evaluate(evt)
+            if decision.matched_rule_id.startswith("rule_error:"):
+                raise ValueError(f"Rensningen avbröts utan att radera något. {decision.reason}")
+            if not decision.allowed:
+                blocked_ids.append(evt.event_id)
         return self.store.delete_events(blocked_ids)
+
+    # -- Åtkomst --
+
+    def api_token(self) -> str:
+        """Hemlig nyckel för HTTP-API:t. Skapas vid första anropet och ligger bredvid databasen."""
+        if self._api_token is None:
+            if self.store.db_path == ":memory:":
+                self._api_token = secrets.token_urlsafe(32)
+            else:
+                path = Path(self.store.db_path).parent / "api_token"
+                if path.exists():
+                    self._api_token = path.read_text(encoding="utf-8").strip() or None
+                if self._api_token is None:
+                    self._api_token = secrets.token_urlsafe(32)
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(self._api_token, encoding="utf-8")
+                    os.replace(tmp, path)
+        return self._api_token
 
     # -- Ingestion --
 
@@ -136,10 +172,13 @@ class ContextEngine:
         return await self.pipeline.run(ctx)
 
     def ingest_sync(self, event: RawContextEvent) -> IngestPipelineResult:
-        return asyncio.run(self.ingest(event))
+        with self.lock:
+            return asyncio.run(self.ingest(event))
 
     def poll_collector(self, collector: CollectorProtocol) -> List[IngestPipelineResult]:
-        return [self.ingest_sync(evt) for evt in collector.poll()]
+        # Insamlaren läser utanför låset (den kan vänta på git eller Win32); intaget sker under det.
+        events = collector.poll()
+        return [self.ingest_sync(evt) for evt in events]
 
     # -- Knowledge Base: feedback, förklaring & underhåll --
 

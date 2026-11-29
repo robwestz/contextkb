@@ -47,6 +47,8 @@ class ContextEngineConfig(BaseSettings):
     # Lokal HTTP-brygga för Chrome-extension, IDE-snippets & UI
     api_host: str = "127.0.0.1"
     api_port: int = 8765
+    # Kommaseparerade ursprung som får anropa API:t från en webbläsare. Tomt = enbart webbläsartillägg.
+    api_allowed_origins: str = ""
 
     # Presens-kontext (rullande fönster — aldrig hela dagsloggen)
     present_window_minutes: int = 30
@@ -86,6 +88,9 @@ class ContextEngineConfig(BaseSettings):
             "case_sensitive": False,
             "extra": "ignore",
         }
+
+    def allowed_origins(self) -> list[str]:
+        return [o.strip() for o in self.api_allowed_origins.split(",") if o.strip()]
 
     def resolved_db_path(self) -> str:
         if self.db_path:

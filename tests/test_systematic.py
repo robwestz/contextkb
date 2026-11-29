@@ -275,6 +275,7 @@ class TestSystematicPredictability(unittest.TestCase):
         thread.start()
         try:
             base = f"http://127.0.0.1:{port}"
+            auth = {"Authorization": f"Bearer {self.engine.api_token()}"}
 
             # 1. POST /ingest
             req = urllib.request.Request(
@@ -287,7 +288,7 @@ class TestSystematicPredictability(unittest.TestCase):
                     "url": "https://github.com/dream-num/univer",
                     "content": "Tittar på dream-num/univer via Chrome Extension",
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **auth},
                 method="POST",
             )
             with urllib.request.urlopen(req) as resp:
@@ -298,7 +299,7 @@ class TestSystematicPredictability(unittest.TestCase):
             req2 = urllib.request.Request(
                 f"{base}/assemble",
                 data=json.dumps({"mode": "present_quick_ask", "query": "Vad är univer?", "session_id": "http_sess"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **auth},
                 method="POST",
             )
             with urllib.request.urlopen(req2) as resp2:

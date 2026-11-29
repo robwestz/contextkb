@@ -3,12 +3,16 @@
 Fluent, feltolerant och deterministisk ingestion-pipeline (inspirerad av SIE-X pipeline.py).
 
 Stegordning:
-  1. DeduplicateStep                -> Filtrerar alt-tab-flimmer och identiska dubbletter
-  2. PolicyFilterStep               -> Tillämpar CapturePolicy + maskerar hemligheter + shardar
-  3. EntityAndSignalExtractionStep  -> Extraherar GitHub-repon, projekt, beslut, fallgropar (+ valfri SIE-X)
-  4. EpisodeSegmentationStep        -> Bygger rubricerad presens-episod + synkar present_context.md
-  5. KnowledgeDistillationStep      -> Uppdaterar noder, grafkanter, PageRank & usefulness + evergreen_kb.md
-  6. CommunicationDebtDetectorStep  -> Mäter kommunikationsskuld vid handoffs/beslut
+  1. GateStep                       -> Tillämpar CapturePolicy och maskerar alla fält. Avbryter vid fel.
+  2. DeduplicateStep                -> Filtrerar identiska dubbletter (jämför maskerad mot lagrad text)
+  3. PersistEventStep               -> Sparar den godkända händelsen + shard. Avbryter vid fel.
+  4. EntityAndSignalExtractionStep  -> Extraherar GitHub-repon, projekt, beslut, fallgropar (+ valfri SIE-X)
+  5. EpisodeSegmentationStep        -> Bygger rubricerad presens-episod + synkar present_context.md
+  6. KnowledgeDistillationStep      -> Uppdaterar noder, grafkanter, PageRank & usefulness + evergreen_kb.md
+  7. CommunicationDebtDetectorStep  -> Mäter kommunikationsskuld vid handoffs/beslut
+
+Grinden står först så att ingen omaskerad eller ogodkänd händelse når ett steg som läser eller
+skriver lagret. Ett steg med ``abort_on_error = True`` stoppar hela intaget om det kastar.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from .models import (
     NodeType,
     PolicyDecision,
     RawContextEvent,
+    RuleAction,
     VerificationStatus,
     estimate_tokens,
 )
@@ -58,6 +63,7 @@ class IngestPipelineContext:
 
     accepted: bool = True
     deduplicated: bool = False
+    aborted_by: Optional[str] = None
     policy_decision: Optional[PolicyDecision] = None
     redacted_types: List[str] = field(default_factory=list)
     extracted_entities: List[Tuple[str, str, NodeType]] = field(default_factory=list)
@@ -105,6 +111,9 @@ class IngestPipelineResult:
 
 
 class IngestStep(ABC):
+    # True = ett undantag i steget avvisar händelsen och stoppar pipelinen (fail-closed).
+    abort_on_error: bool = False
+
     def __init__(self, name: Optional[str] = None) -> None:
         self._name = name or self.__class__.__name__
 
@@ -140,8 +149,15 @@ class DeduplicateStep(IngestStep):
         return ctx
 
 
-class PolicyFilterStep(IngestStep):
-    """Evaluerar CapturePolicy, maskerar hemligheter och sparar godkända händelser."""
+class GateStep(IngestStep):
+    """
+    Grinden: evaluerar CapturePolicy och maskerar samtliga fält. Skriver ingenting.
+
+    Står först i pipelinen och avbryter vid fel, så att en händelse som inte gått igenom
+    policy och maskering aldrig når lagret (M1 i docs/FORSLAG.md).
+    """
+
+    abort_on_error = True
 
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
         decision = ctx.policy.evaluate(ctx.event)
@@ -150,14 +166,20 @@ class PolicyFilterStep(IngestStep):
             ctx.accepted = False
             return ctx
 
-        if ctx.config.redact_secrets_by_default or decision.action.value == "redact_only":
-            clean_c, h1 = ctx.policy.redact_text(ctx.event.content)
-            clean_t, h2 = ctx.policy.redact_text(ctx.event.window_title)
-            ctx.event.content = clean_c
-            ctx.event.window_title = clean_t
-            ctx.redacted_types = sorted(set(h1 + h2))
+        if ctx.config.redact_secrets_by_default or decision.action == RuleAction.REDACT_ONLY:
+            ctx.redacted_types = ctx.policy.redact_event(ctx.event)
             decision.redacted_fields = ctx.redacted_types
+        return ctx
 
+
+class PersistEventStep(IngestStep):
+    """Sparar den godkända, maskerade händelsen. Går den inte att spara byggs inget ovanpå den."""
+
+    abort_on_error = True
+
+    async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
+        if not ctx.accepted:
+            return ctx
         ctx.store.save_event(ctx.event)
         ctx.memory_files.append_event_to_shard(ctx.event)
         return ctx
@@ -491,14 +513,21 @@ class ContextPipeline:
             except Exception as exc:
                 msg = f"{step.name} misslyckades: {type(exc).__name__}: {exc}"
                 ctx.errors.append(msg)
-                logger.error(msg, exc_info=True)
+                if step.abort_on_error:
+                    ctx.accepted = False
+                    ctx.aborted_by = step.name
+                    logger.error("%s — händelsen avvisas", msg)
+                else:
+                    logger.error(msg, exc_info=True)
             finally:
                 ctx.timings[step.name] = round(time.perf_counter() - t0, 5)
             if not ctx.accepted:
                 break
 
         rejection_reason = None
-        if ctx.deduplicated:
+        if ctx.aborted_by:
+            rejection_reason = f"step_error:{ctx.aborted_by}"
+        elif ctx.deduplicated:
             rejection_reason = "deduplicated"
         elif ctx.policy_decision and not ctx.policy_decision.allowed:
             rejection_reason = ctx.policy_decision.matched_rule_id
