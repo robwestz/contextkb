@@ -11,6 +11,7 @@ Exempel:
     python -m context_kb policy list
     python -m context_kb policy toggle rule_chrome_canary_incognito --disable
     python -m context_kb kb top
+    python -m context_kb token
     python -m context_kb serve --port 8765
     python -m context_kb watch --interval 1.0
 """
@@ -140,15 +141,20 @@ def build_parser() -> argparse.ArgumentParser:
     m_sub = p_mode.add_subparsers(dest="mode_cmd", required=True)
     m_sub.add_parser("list", help="Lista samtliga användningssätt")
 
+    # token
+    sub.add_parser("token", help="Skriv ut API-nyckeln som tillägget och skript ska skicka till HTTP-bryggan")
+
     # serve
     p_srv = sub.add_parser("serve", help="Starta lokal HTTP JSON-brygga för Chrome-extension & UI")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8765)
+    p_srv.add_argument("--allow-remote", action="store_true", help="Tillåt bindning utanför loopback (token krävs alltid)")
 
     # watch
     p_w = sub.add_parser("watch", help="Starta lokal bakgrundsbevakning (Windows-fönster + valfri git-mapp + HTTP-brygga)")
     p_w.add_argument("--host", default="127.0.0.1")
     p_w.add_argument("--port", type=int, default=8765)
+    p_w.add_argument("--allow-remote", action="store_true", help="Tillåt bindning utanför loopback (token krävs alltid)")
     p_w.add_argument("--interval", type=float, default=1.0, help="Poll-intervall i sekunder")
     p_w.add_argument("--git-root", default=None, help="Valfri mapp att bevaka efter git-repon")
 
@@ -258,10 +264,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     title_pattern=args.title_pattern,
                     is_incognito=True if args.incognito_only else None,
                 )
-                engine.add_capture_rule(rule)
+                try:
+                    engine.add_capture_rule(rule)
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
                 print(json.dumps({"added": rule.rule_id}, indent=2))
             elif args.policy_cmd == "purge":
-                purged = engine.purge_matching_policy()
+                try:
+                    purged = engine.purge_matching_policy()
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
                 print(json.dumps({"purged_events": purged}, indent=2))
             return 0
 
@@ -301,9 +315,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(engine.registry.describe())
             return 0
 
+        if args.command == "token":
+            print(engine.api_token())
+            return 0
+
         if args.command == "serve":
-            srv = create_http_server(engine, host=args.host, port=args.port)
+            srv = create_http_server(engine, host=args.host, port=args.port, allow_remote=args.allow_remote)
             print(f"ContextKB HTTP-brygga igång på http://{args.host}:{args.port} (Ctrl+C för att avsluta)")
+            print("Alla anrop kräver token. Kör 'ctxkb token' och klistra in den i tilläggets inställningar.")
             try:
                 srv.serve_forever()
             except KeyboardInterrupt:
@@ -311,13 +330,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.command == "watch":
-            srv = create_http_server(engine, host=args.host, port=args.port)
+            srv = create_http_server(engine, host=args.host, port=args.port, allow_remote=args.allow_remote)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             collectors = [WindowsActiveWindowCollector()]
             if args.git_root:
                 collectors.append(GitWorkspaceCollector(args.git_root))
             print(f"ContextKB watch aktivt: HTTP http://{args.host}:{args.port} + {len(collectors)} lokala insamlare (Ctrl+C avslutar)")
+            print("Alla anrop kräver token. Kör 'ctxkb token' och klistra in den i tilläggets inställningar.")
             try:
                 while True:
                     for col in collectors:

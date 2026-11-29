@@ -316,7 +316,7 @@ Varje rad avslutas med gröna tester och en commit. Siffror märkta "förslag" �
 | Fas | Innehåll | Grind | Läge |
 |---|---|---|---|
 | 1a | Grind: avbryter vid fel, maskerar alla fält, validerar regler, UTC | Kanarie i valfritt fält når aldrig disk; trasig regel ger avslag | Klar. `tests/test_gate.py`, 15 tester |
-| 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Ej påbörjad |
+| 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Klar. `tests/test_http_access.py`, 12 tester. Tilläggets inställningssida kräver provkörning i Chrome och Canary |
 | 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Ej påbörjad |
 | 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Ej påbörjad |
 | 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Ej påbörjad |

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <title>ContextKB Browser Bridge</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; max-width: 520px; }
+    label { display: block; margin-top: 16px; font-weight: 600; }
+    input { width: 100%; padding: 6px 8px; margin-top: 4px; box-sizing: border-box; }
+    p.hint { margin: 4px 0 0; color: #555; }
+    button { margin: 20px 8px 0 0; padding: 6px 14px; }
+    #result { margin-top: 16px; min-height: 1.5em; }
+    .ok { color: #1a7f37; }
+    .fail { color: #b42318; }
+  </style>
+</head>
+<body>
+  <h1>ContextKB Browser Bridge</h1>
+
+  <label for="token">Token</label>
+  <input id="token" type="password" autocomplete="off">
+  <p class="hint">Kör <code>ctxkb token</code> och klistra in resultatet. Utan token skickas ingenting.</p>
+
+  <label for="appName">Appnamn</label>
+  <input id="appName" type="text" placeholder="chrome, chrome_canary eller edge">
+  <p class="hint">Skriv <code>chrome_canary</code> i Canary. Tomt fält ger chrome eller edge automatiskt.</p>
+
+  <label for="profileName">Profil</label>
+  <input id="profileName" type="text" placeholder="t.ex. Work">
+  <p class="hint">Valfritt. Regler med <code>profile_pattern</code> matchar på det här namnet.</p>
+
+  <button id="save">Spara</button>
+  <button id="test">Testa anslutning</button>
+  <div id="result"></div>
+
+  <script src="options.js"></script>
+</body>
+</html>

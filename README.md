@@ -7,6 +7,8 @@ En modulär, deterministisk lokal kontextdatabas, kunskapsbas och lägesmotor by
 3. Upptäcka och stänga **kommunikationsskuld** (10–15 %-lästäckningsregeln, dolda README-referenser och saknade utfalls-DoD) via en deterministisk revisor (`PASS / WARN / BLOCK`) och självbärande `HandoffContract`.
 4. På sekunder montera förutsägbara, tokenbudgeterade **användningssätt (Modes)** via kod eller JSON.
 
+Plan, måste-krav och byggläge står i [`docs/FORSLAG.md`](docs/FORSLAG.md).
+
 ## Snabbstart
 
 ```bash
@@ -18,6 +20,11 @@ python -m context_kb init
 
 # 3. Starta lokal bevakning + HTTP-brygga (127.0.0.1:8765) för Chrome-extensionen
 python -m context_kb watch --git-root D:\repos
+
+# 3b. Ge tillägget åtkomst: skriv ut token och klistra in den i tilläggets inställningar.
+#     Alla HTTP-anrop utom GET /health kräver 'Authorization: Bearer <token>'.
+#     I Chrome Canary: sätt appnamnet till chrome_canary på samma sida.
+python -m context_kb token
 
 # 4. Ställ en snabbfråga mot presens-kontexten (redo att pipa in i Claude/Gemini CLI)
 python -m context_kb ask "Vad kan univer användas till?" --mode present_quick_ask
@@ -44,9 +51,9 @@ python -m unittest discover -s tests -v
 - `context_kb/memory_files.py` — Rullande `present_context.md`, `evergreen_kb.md` och tokenbegränsade JSONL-shards.
 - `context_kb/store.py` — SQLite (WAL + FTS5 + grafkanter + comm-debt + policy-state).
 - `context_kb/comm_debt.py` — Systematisk revisor för 10–15 %-regeln, implicita antaganden och utfalls-DoD.
-- `context_kb/pipeline.py` — 6-stegs feltolerant pipeline (inkl. alt-tab-deduplicering).
+- `context_kb/pipeline.py` — 7-stegs pipeline där grinden (policy + maskering av alla fält) står först och avbryter vid fel.
 - `context_kb/modes.py` — 4 komponerbara block + 6 standardlägen + deklarativ JSON-laddare.
 - `context_kb/collectors.py` — Windows Win32 `ctypes`-fönsterföljare + Git-arbetsytabevakare.
-- `context_kb/server.py` — Lokal HTTP JSON-server (`127.0.0.1:8765`) för Chrome-extension & framtida UI.
+- `context_kb/server.py` — Lokal HTTP JSON-server (`127.0.0.1:8765`) med token och ursprungskontroll, för Chrome-extension & framtida UI.
 - `context_kb/cli.py` — Komplett CLI (`ctxkb` / `python -m context_kb`).
-- `browser_bridge/` — Färdig Chrome/Chrome Canary MV3-extension med exakt `tab.incognito`-flagga.
+- `browser_bridge/` — Chrome/Chrome Canary MV3-extension med exakt `tab.incognito`-flagga och inställningssida för token, appnamn och profil.
