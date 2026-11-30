@@ -102,7 +102,7 @@ class TestAtomicEvents(WriterTestCase):
             return original(store, edge)
 
         with mock.patch.object(SQLiteContextKnowledgeStore, "upsert_edge", flaky):
-            res = self.engine.ingest_sync(self.event(tags=["a", "b"]))
+            res = self.engine.ingest_sync(self.event(tags=["alfa", "beta"]))  # fyra kort ger sex kanter
         self.assertTrue(res.accepted)
         self.assertTrue(any("KnowledgeDistillationStep" in e for e in res.errors))
         self.assertGreater(calls["n"], 2)

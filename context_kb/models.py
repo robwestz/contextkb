@@ -12,9 +12,9 @@ import math
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, computed_field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
 
 def utc_now() -> datetime:
@@ -134,6 +134,9 @@ class Claim(BaseModel):
     status: VerificationStatus = VerificationStatus.OBSERVED
     created_at: datetime = Field(default_factory=utc_now)
     source_event_ids: List[str] = Field(default_factory=list)
+    # False när påståendet lästs utan sina källor (intaget). Då är source_event_ids tom utan att betyda
+    # "inga källor", och nya källor köas på kortet i stället.
+    _sources_known: bool = PrivateAttr(default=True)
 
 
 class RawContextEvent(BaseModel):
@@ -195,6 +198,8 @@ class EpisodeStep(BaseModel):
     event_ids: List[str] = Field(default_factory=list)
     # Entiteter som stegets händelser bar. None = okänt (steg migrerat från v1).
     entities: Optional[List[str]] = None
+    # Nyckeln till kortet steget främst handlar om (None om steget saknar entiteter).
+    primary_key: Optional[str] = None
 
 
 class Episode(BaseModel):
@@ -264,6 +269,8 @@ class KnowledgeNode(BaseModel):
     last_seen: datetime = Field(default_factory=utc_now)
     usefulness: UsefulnessBreakdown = Field(default_factory=UsefulnessBreakdown)
     is_evergreen: bool = False
+    # (claim_id, event_id) som ska läggas till påståenden vars källor inte är inlästa.
+    _pending_sources: List[Tuple[str, str]] = PrivateAttr(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -321,7 +328,9 @@ class KnowledgeNode(BaseModel):
         text = text.strip()
         for claim in self.claims:
             if claim.kind == kind and claim.text == text:
-                if event_id not in claim.source_event_ids:
+                if not claim._sources_known:
+                    self._pending_sources.append((claim.claim_id, event_id))
+                elif event_id not in claim.source_event_ids:
                     claim.source_event_ids.append(event_id)
                     del claim.source_event_ids[:-MAX_SOURCES_PER_CLAIM]
                 if _STATUS_RANK[status] > _STATUS_RANK[claim.status]:

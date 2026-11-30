@@ -32,7 +32,8 @@ V2_TABLES_SQL = """
         detail TEXT NOT NULL,
         app_name TEXT NOT NULL,
         url TEXT,
-        entities_json TEXT
+        entities_json TEXT,
+        primary_key TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_steps_episode ON episode_steps(episode_id, position);
 

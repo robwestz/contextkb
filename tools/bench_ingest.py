@@ -7,7 +7,8 @@ Mäter intagstiden när kunskapsbasen växer (grinden för fas 1e i docs/FORSLAG
 
 Varje händelse bär ett nytt repo, en av fem arbetsytor och två av 47 taggar, så att både nya kort
 och hårt belastade nav (projekt, begrepp) finns med. Utskriften är medianen per händelse i början
-och vid jämna steg, samt tiden för ett underhåll i slutet.
+och vid jämna steg, samt tiden för ett underhåll i slutet. Väggklockan påverkas av vad datorn gör i
+övrigt; processortiden (cpu) är måttet att jämföra mellan körningar.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ def main(total: int) -> None:
         engine = ContextEngine(db_path=str(Path(tmp) / "ctx.sqlite3"), memory_dir=str(Path(tmp) / "memory"))
         t0 = utc_now() - timedelta(days=3)
         times = []
+        cpu = []
         checkpoints = sorted({100, total // 10, total // 2, total})
         for i in range(total):
             event = RawContextEvent(
@@ -43,22 +45,23 @@ def main(total: int) -> None:
                 tags=[f"t{i % 30}", f"u{i % 17}"],
                 content=f"Tittar på repo {i}",
             )
-            start = time.perf_counter()
+            start, cpu_start = time.perf_counter(), time.process_time()
             result = engine.ingest_sync(event)
             times.append((time.perf_counter() - start) * 1000)
+            cpu.append((time.process_time() - cpu_start) * 1000)
             assert result.accepted and not result.errors, result.errors
             if i + 1 in checkpoints:
                 window = times[-100:]
                 stats = engine.store.get_stats()
                 print(
                     f"händelse {i + 1:>6}: median {statistics.median(window):6.1f} ms, "
-                    f"högst {max(window):6.1f} ms | kort {stats['knowledge_nodes']}, "
+                    f"cpu {statistics.mean(cpu[-100:]):6.1f} ms, högst {max(window):6.1f} ms | kort {stats['knowledge_nodes']}, "
                     f"kanter {stats['knowledge_edges']}, påståenden {stats['claims']}",
                     flush=True,
                 )
-        start = time.perf_counter()
+        start, cpu_start = time.perf_counter(), time.process_time()
         engine.maintain(reference_time=t0 + timedelta(seconds=20 * total))
-        print(f"underhåll: {time.perf_counter() - start:.1f} s")
+        print(f"underhåll: {time.perf_counter() - start:.1f} s, cpu {time.process_time() - cpu_start:.1f} s")
         engine.close()
 
 

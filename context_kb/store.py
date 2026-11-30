@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .migrations import V2_TABLES_SQL, migrate_v1_to_v2
 from .models import (
+    MAX_SOURCES_PER_CLAIM,
     Claim,
     ClaimKind,
     CommunicationDebtRecord,
@@ -201,10 +202,18 @@ class SQLiteContextKnowledgeStore:
     );
     """ + V2_TABLES_SQL
 
+    # v5: steg bär nyckeln till sitt främsta kort, och kanter skapas bara för det händelsen visar.
+    #     Äldre kanter som påstod mer än så (relationen sattes efter händelsetyp på hela episoden) tas bort.
     # v4: flaggan events.compacted betyder "innehållet tömt" och ingenting annat.
     # v3: FTS-raderna har ett radnummer härlett ur kortets eller episodens id, så att en rad kan
     # bytas utan att hela indexet genomsöks.
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
+
+    # Relationer från v1–v4 som sattes efter händelsetyp på alla entiteter i episoden. De påstod saker
+    # som ingen händelse visade (t.ex. att ett repo som bara skymtats valts för kloning).
+    RETIRED_RELATIONS = (
+        "SELECTED_FOR_CLONE", "QUERIED_IN_EPISODE", "INFORMED_DECISION", "ALIGNED_WITH_GOAL", "EPISODE_SEQUENCE",
+    )
 
     # En händelse bär innehåll så länge något av de här fälten är ifyllt.
     _HAS_PAYLOAD = "(COALESCE(content, '') != '' OR COALESCE(tags_json, '[]') != '[]' OR COALESCE(metadata_json, '{}') != '{}')"
@@ -265,6 +274,17 @@ class SQLiteContextKnowledgeStore:
             # v4: i v1 betydde compacted "destillerad". Nu betyder flaggan "innehållet tömt", så en rad som
             # fortfarande bär innehåll får den nollställd.
             self._conn.execute("UPDATE events SET compacted = 0 WHERE compacted = 1 AND " + self._HAS_PAYLOAD)
+            version = 4
+        if version == 4:
+            step_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(episode_steps)").fetchall()}
+            if "primary_key" not in step_columns:
+                self._conn.execute("ALTER TABLE episode_steps ADD COLUMN primary_key TEXT")
+            ph = ",".join("?" for _ in self.RETIRED_RELATIONS)
+            self._conn.execute(
+                f"DELETE FROM edge_sources WHERE edge_id IN (SELECT edge_id FROM knowledge_edges WHERE relation IN ({ph}))",
+                self.RETIRED_RELATIONS,
+            )
+            self._conn.execute(f"DELETE FROM knowledge_edges WHERE relation IN ({ph})", self.RETIRED_RELATIONS)
         self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._conn.commit()
 
@@ -486,8 +506,8 @@ class SQLiteContextKnowledgeStore:
                 if position < keep:
                     continue
                 self._conn.execute(
-                    "INSERT INTO episode_steps (step_id, episode_id, position, timestamp, heading, detail, app_name, url, entities_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO episode_steps (step_id, episode_id, position, timestamp, heading, detail, app_name, url, entities_json, primary_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         step.step_id,
                         episode.episode_id,
@@ -498,6 +518,7 @@ class SQLiteContextKnowledgeStore:
                         step.app_name,
                         step.url,
                         None if step.entities is None else json.dumps(step.entities, ensure_ascii=False),
+                        step.primary_key,
                     ),
                 )
                 for event_id in step.event_ids:
@@ -534,11 +555,15 @@ class SQLiteContextKnowledgeStore:
 
     # -- Knowledge Nodes & Graph --
 
-    def get_node_by_key(self, canonical_key: str) -> Optional[KnowledgeNode]:
-        row = self._conn.execute(
-            "SELECT * FROM knowledge_nodes WHERE canonical_key = ?", (canonical_key,)
-        ).fetchone()
-        return self._row_to_node(row) if row else None
+    def get_node_by_key(self, canonical_key: str, with_sources: bool = True) -> Optional[KnowledgeNode]:
+        """
+        Läs ett kort. Med ``with_sources=False`` läses påståendena utan sina källhändelser, vilket
+        intaget använder: det lägger bara till, och ett nav kan bära hundratals källrader.
+        """
+        row = self._conn.execute("SELECT * FROM knowledge_nodes WHERE canonical_key = ?", (canonical_key,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_node(row, self._load_claims([row["node_id"]], with_sources=with_sources)[row["node_id"]])
 
     def get_node_ref(self, canonical_key: str) -> Optional[sqlite3.Row]:
         """Bara kortets id (``.node_id`` via ``row['node_id']``), utan att läsa påståenden. None om kortet saknas."""
@@ -551,101 +576,126 @@ class SQLiteContextKnowledgeStore:
         claims = self._load_claims([r["node_id"] for r in rows])
         return [self._row_to_node(r, claims[r["node_id"]]) for r in rows]
 
-    def _load_claims(self, node_ids: Sequence[str]) -> Dict[str, List[Claim]]:
-        """Läs påståenden och deras källor för flera kort i få frågor."""
+    def _load_claims(self, node_ids: Sequence[str], with_sources: bool = True) -> Dict[str, List[Claim]]:
+        """Läs påståenden (och, om så begärs, deras källor) för flera kort i få frågor."""
         out: Dict[str, List[Claim]] = {nid: [] for nid in node_ids}
         ids = list(out.keys())
         for start in range(0, len(ids), 400):
             chunk = ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            # CROSS JOIN låser ordningen: först kortets påståenden (index), sedan deras källor (primärnyckel).
-            # Utan det kan SQLite välja att gå igenom hela claim_sources. Källorna sorteras här i den
-            # ordning de lades till.
-            found: Dict[str, List[Tuple[int, str]]] = {}
-            for row in self._conn.execute(
-                f"SELECT cs.claim_id, cs.event_id, cs.rowid AS rid FROM claims c CROSS JOIN claim_sources cs "
-                f"ON cs.claim_id = c.claim_id WHERE c.node_id IN ({ph})",
-                chunk,
-            ):
-                found.setdefault(row["claim_id"], []).append((row["rid"], row["event_id"]))
-            sources: Dict[str, List[str]] = {cid: [e for _, e in sorted(items)] for cid, items in found.items()}
+            sources: Dict[str, List[str]] = {}
+            if with_sources:
+                # CROSS JOIN låser ordningen: först kortets påståenden (index), sedan deras källor (primärnyckel).
+                # Utan det kan SQLite välja att gå igenom hela claim_sources. Källorna sorteras här i den
+                # ordning de lades till.
+                found: Dict[str, List[Tuple[int, str]]] = {}
+                for row in self._conn.execute(
+                    f"SELECT cs.claim_id, cs.event_id, cs.rowid AS rid FROM claims c CROSS JOIN claim_sources cs "
+                    f"ON cs.claim_id = c.claim_id WHERE c.node_id IN ({ph})",
+                    chunk,
+                ):
+                    found.setdefault(row["claim_id"], []).append((row["rid"], row["event_id"]))
+                sources = {cid: [e for _, e in sorted(items)] for cid, items in found.items()}
             for row in self._conn.execute(
                 f"SELECT * FROM claims WHERE node_id IN ({ph}) ORDER BY node_id ASC, position ASC", chunk
             ):
-                out[row["node_id"]].append(
-                    Claim(
-                        claim_id=row["claim_id"],
-                        kind=ClaimKind(row["kind"]),
-                        text=row["text"],
-                        status=VerificationStatus(row["status"]),
-                        created_at=datetime.fromisoformat(row["created_at"]),
-                        source_event_ids=sources.get(row["claim_id"], []),
-                    )
+                claim = Claim(
+                    claim_id=row["claim_id"],
+                    kind=ClaimKind(row["kind"]),
+                    text=row["text"],
+                    status=VerificationStatus(row["status"]),
+                    created_at=datetime.fromisoformat(row["created_at"]),
+                    source_event_ids=sources.get(row["claim_id"], []),
                 )
+                claim._sources_known = with_sources
+                out[row["node_id"]].append(claim)
         return out
 
     def _sync_claims(self, node: KnowledgeNode) -> None:
-        """Skriv kortets påståenden och källor. Påståenden som lämnat kortet tas bort med sina källor."""
+        """
+        Skriv det som ändrats på kortet: nya och ändrade påståenden, nya källor och det som fallit
+        för ett tak. Ett påstående behåller sitt löpnummer hela livet och nya får nästa lediga, så
+        ordningen är tillkomstordningen och inga andra rader förskjuts.
+        """
+        conn = self._conn
         existing = {
             row["claim_id"]: (row["text"], row["status"], row["position"])
-            for row in self._conn.execute(
+            for row in conn.execute(
                 "SELECT claim_id, text, status, position FROM claims WHERE node_id = ?", (node.node_id,)
             ).fetchall()
         }
         stored_sources: Dict[str, set] = {}
-        for row in self._conn.execute(
-            "SELECT cs.claim_id, cs.event_id FROM claims c CROSS JOIN claim_sources cs ON cs.claim_id = c.claim_id "
-            "WHERE c.node_id = ?",
-            (node.node_id,),
-        ).fetchall():
-            stored_sources.setdefault(row["claim_id"], set()).add(row["event_id"])
+        if any(claim._sources_known and claim.claim_id in existing for claim in node.claims):
+            for row in conn.execute(
+                "SELECT cs.claim_id, cs.event_id FROM claims c CROSS JOIN claim_sources cs ON cs.claim_id = c.claim_id "
+                "WHERE c.node_id = ?",
+                (node.node_id,),
+            ).fetchall():
+                stored_sources.setdefault(row["claim_id"], set()).add(row["event_id"])
+
         current = set()
-        # Ett påstående behåller sitt löpnummer hela livet; nya får nästa lediga. Då förskjuts inga
-        # andra rader när ett gammalt påstående faller för taket, och ordningen är fortfarande tillkomstordningen.
         next_position = max((stored[2] for stored in existing.values()), default=-1) + 1
         for claim in node.claims:
             current.add(claim.claim_id)
             stored = existing.get(claim.claim_id)
-            if stored is not None:
-                position = stored[2]
-                # Bara påståenden som ändrats sedan senast skrivs.
-                if stored[:2] == (claim.text, claim.status.value) and stored_sources.get(
-                    claim.claim_id, set()
-                ) == set(claim.source_event_ids):
-                    continue
-            else:
+            if stored is None:
                 position = next_position
                 next_position += 1
-            self._conn.execute(
-                """
-                INSERT INTO claims (claim_id, node_id, kind, text, status, created_at, position)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(claim_id) DO UPDATE SET
-                    text = excluded.text, status = excluded.status, position = excluded.position
-                """,
-                (
-                    claim.claim_id,
-                    node.node_id,
-                    claim.kind.value,
-                    claim.text,
-                    claim.status.value,
-                    claim.created_at.isoformat(),
-                    position,
-                ),
-            )
-            for event_id in claim.source_event_ids:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO claim_sources (claim_id, event_id) VALUES (?, ?)", (claim.claim_id, event_id)
+            else:
+                position = stored[2]
+            if stored is None or stored[:2] != (claim.text, claim.status.value):
+                conn.execute(
+                    """
+                    INSERT INTO claims (claim_id, node_id, kind, text, status, created_at, position)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(claim_id) DO UPDATE SET text = excluded.text, status = excluded.status
+                    """,
+                    (
+                        claim.claim_id,
+                        node.node_id,
+                        claim.kind.value,
+                        claim.text,
+                        claim.status.value,
+                        claim.created_at.isoformat(),
+                        position,
+                    ),
                 )
-            # Källor som påståendet släppt (taket MAX_SOURCES_PER_CLAIM) tas bort även i lagret.
-            ph = ",".join("?" for _ in claim.source_event_ids)
-            self._conn.execute(
-                f"DELETE FROM claim_sources WHERE claim_id = ? AND event_id NOT IN ({ph})",
-                [claim.claim_id, *claim.source_event_ids],
+            if not claim._sources_known:
+                continue  # källorna är inte inlästa; nya källor ligger i kortets kö nedan
+            wanted = set(claim.source_event_ids)
+            if stored is None or stored_sources.get(claim.claim_id, set()) != wanted:
+                for event_id in claim.source_event_ids:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO claim_sources (claim_id, event_id) VALUES (?, ?)", (claim.claim_id, event_id)
+                    )
+                if stored is not None:
+                    # Källor som påståendet släppt (taket MAX_SOURCES_PER_CLAIM) tas bort även i lagret.
+                    ph = ",".join("?" for _ in claim.source_event_ids)
+                    conn.execute(
+                        f"DELETE FROM claim_sources WHERE claim_id = ? AND event_id NOT IN ({ph})",
+                        [claim.claim_id, *claim.source_event_ids],
+                    )
+
+        # Källor som köats på påståenden vars källor inte lästs in. Taket hålls här i lagret.
+        for claim_id, event_id in node._pending_sources:
+            if claim_id not in current:
+                continue
+            conn.execute("INSERT OR IGNORE INTO claim_sources (claim_id, event_id) VALUES (?, ?)", (claim_id, event_id))
+            excess = (
+                conn.execute("SELECT COUNT(*) FROM claim_sources WHERE claim_id = ?", (claim_id,)).fetchone()[0]
+                - MAX_SOURCES_PER_CLAIM
             )
+            if excess > 0:
+                conn.execute(
+                    "DELETE FROM claim_sources WHERE rowid IN "
+                    "(SELECT rowid FROM claim_sources WHERE claim_id = ? ORDER BY rowid ASC LIMIT ?)",
+                    (claim_id, excess),
+                )
+        node._pending_sources.clear()
+
         for claim_id in sorted(set(existing) - current):
-            self._conn.execute("DELETE FROM claim_sources WHERE claim_id = ?", (claim_id,))
-            self._conn.execute("DELETE FROM claims WHERE claim_id = ?", (claim_id,))
+            conn.execute("DELETE FROM claim_sources WHERE claim_id = ?", (claim_id,))
+            conn.execute("DELETE FROM claims WHERE claim_id = ?", (claim_id,))
 
     def get_all_edge_tuples(self) -> List[Tuple[str, str, float]]:
         rows = self._conn.execute(
@@ -654,7 +704,7 @@ class SQLiteContextKnowledgeStore:
         return [(r["source_node_id"], r["target_node_id"], float(r["weight"])) for r in rows]
 
     @ResilienceGuard.retry_sync(max_tries=3)
-    def upsert_node(self, node: KnowledgeNode) -> None:
+    def upsert_node(self, node: KnowledgeNode, reindex: bool = True) -> None:
         with self._transaction():
             self._conn.execute(
                 """
@@ -704,7 +754,25 @@ class SQLiteContextKnowledgeStore:
                 ),
             )
             self._sync_claims(node)
-            self._write_node_fts(node)
+            if reindex:  # False när det indexerade (titel, sammanfattning, fakta, taggar) är oförändrat
+                self._write_node_fts(node)
+
+    def update_scores(self, nodes: Sequence[KnowledgeNode]) -> None:
+        """Skriv bara poäng och nivå för korten. Påståenden och sökindex berörs inte."""
+        with self._transaction():
+            self._conn.executemany(
+                "UPDATE knowledge_nodes SET usefulness_json = ?, usefulness_score = ?, tier = ?, is_evergreen = ? WHERE node_id = ?",
+                [
+                    (
+                        n.usefulness.model_dump_json(),
+                        n.usefulness.composite_score,
+                        n.usefulness.tier.value,
+                        1 if n.is_evergreen else 0,
+                        n.node_id,
+                    )
+                    for n in nodes
+                ],
+            )
 
     def bump_retrieval_hits(self, node_ids: Sequence[str]) -> None:
         if not node_ids:
@@ -1093,7 +1161,7 @@ class SQLiteContextKnowledgeStore:
             "content", "window_title", "url", "workspace", "profile_name", "tags_json", "metadata_json",
             "app_name", "actor", "session_id",
         ),
-        "episode_steps": ("detail", "heading", "url", "entities_json", "app_name"),
+        "episode_steps": ("detail", "heading", "url", "entities_json", "app_name", "primary_key"),
         "episodes": ("title", "entities_json", "apps_json", "compact_summary", "session_id"),
         "claims": ("text",),
         "knowledge_nodes": ("title", "canonical_key", "sources_seen_json", "sessions_seen_json"),
@@ -1331,6 +1399,7 @@ class SQLiteContextKnowledgeStore:
                 url=row["url"],
                 event_ids=events.get(row["step_id"], []),
                 entities=None if row["entities_json"] is None else json.loads(row["entities_json"]),
+                primary_key=row["primary_key"],
             )
             for row in self._conn.execute(
                 "SELECT * FROM episode_steps WHERE episode_id = ? ORDER BY position ASC", (episode_id,)

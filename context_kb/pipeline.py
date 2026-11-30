@@ -81,6 +81,7 @@ class IngestPipelineContext:
     # Filskrivningar som ska ske först när händelsens transaktion är genomförd.
     post_commit: List[Callable[[], None]] = field(default_factory=list)
     duplicate_event: bool = False
+    previous_primary_key: Optional[str] = None
 
 
 @dataclass
@@ -117,6 +118,27 @@ class IngestPipelineResult:
             "timings": self.timings,
             "errors": self.errors,
         }
+
+
+# Vilket kort ett steg främst handlar om: det mest specifika först, sammanhanget (projekt, begrepp) sist.
+_PRIMARY_ORDER = (
+    NodeType.REPOSITORY,
+    NodeType.URL_RESOURCE,
+    NodeType.TOOL,
+    NodeType.DECISION,
+    NodeType.PITFALL,
+    NodeType.DOMAIN_GOAL,
+    NodeType.PROJECT,
+    NodeType.CONCEPT,
+    NodeType.PERSON_OR_AGENT,
+)
+
+
+def primary_entity_key(entities: List[Tuple[str, str, NodeType]]) -> Optional[str]:
+    """Nyckeln till den entitet en händelse främst handlar om (deterministiskt), eller None."""
+    if not entities:
+        return None
+    return min(entities, key=lambda e: (_PRIMARY_ORDER.index(e[2]) if e[2] in _PRIMARY_ORDER else len(_PRIMARY_ORDER), e[0]))[0]
 
 
 class IngestStep(ABC):
@@ -298,6 +320,11 @@ class EpisodeSegmentationStep(IngestStep):
 
         entity_titles = [title for _, title, _ in ctx.extracted_entities]
         step.entities = list(entity_titles)
+        step.primary_key = primary_entity_key(ctx.extracted_entities)
+        # Det närmast föregående steget i samma episod som handlade om något.
+        ctx.previous_primary_key = (
+            None if start_new else next((s.primary_key for s in reversed(latest.steps) if s.primary_key), None)
+        )
         if start_new:
             episode = Episode(
                 session_id=evt.session_id,
@@ -357,18 +384,32 @@ class KnowledgeDistillationStep(IngestStep):
         EventKind.CODE_CONTEXT: ClaimKind.STATE,
     }
 
+    # Fler entiteter än så i en händelse kopplas i stjärna mot händelsens främsta kort.
+    MAX_PAIRWISE_ENTITIES = 6
+
+    # Händelsetyp -> (kortet handlingen gäller, relation till projektet i samma händelse, vikt).
+    ACTION_RELATIONS: Dict[EventKind, Tuple[NodeType, str, float]] = {
+        EventKind.REPO_CLONE: (NodeType.REPOSITORY, "CLONED_INTO", 1.6),
+        EventKind.DECISION: (NodeType.DECISION, "DECIDED_IN", 1.6),
+        EventKind.DOMAIN_GOAL: (NodeType.DOMAIN_GOAL, "GOAL_OF", 1.6),
+        EventKind.ERROR_SEEN: (NodeType.PITFALL, "SEEN_IN", 1.0),
+    }
+
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
         if not ctx.accepted or not ctx.extracted_entities:
             return ctx
 
         evt = ctx.event
         touched: List[KnowledgeNode] = []
+        reindex: Dict[str, bool] = {}  # sökindexet skrivs bara om för kort vars indexerade text ändrats
         by_agent = evt.actor.startswith("agent:")
         claim_status = VerificationStatus.AGENT_CLAIMED if by_agent else VerificationStatus.OBSERVED
         text = evt.content.strip()
 
         for canonical_key, title, node_type in ctx.extracted_entities:
-            existing = ctx.store.get_node_by_key(canonical_key)
+            # Intaget lägger bara till: kortet läses utan påståendenas källor.
+            existing = ctx.store.get_node_by_key(canonical_key, with_sources=False)
+            indexed_before = None if existing is None else (existing.summary, tuple(existing.facts), tuple(existing.tags))
             if existing is None:
                 node = KnowledgeNode(
                     node_id=f"node_{hashlib.sha1(canonical_key.encode('utf-8')).hexdigest()[:12]}",
@@ -427,52 +468,56 @@ class KnowledgeDistillationStep(IngestStep):
                 if tag.strip():
                     node.add_claim(ClaimKind.TAG, tag.strip(), claim_status, evt.event_id, evt.timestamp)
 
+            reindex[canonical_key] = indexed_before != (node.summary, tuple(node.facts), tuple(node.tags))
             touched.append(node)
 
         # Korten skrivs en gång, sist i steget. Fram till dess slås de upp här.
         local = {node.canonical_key: node for node in touched}
 
-        for i in range(len(touched)):
-            for j in range(i + 1, len(touched)):
-                src_id, tgt_id = sorted([touched[i].node_id, touched[j].node_id])
-                ctx.store.upsert_edge(
-                    KnowledgeEdge(
-                        source_node_id=src_id,
-                        target_node_id=tgt_id,
-                        relation="CO_OCCURRED_IN_EVENT",
-                        weight=1.0,
-                        evidence_event_ids=[evt.event_id],
-                        updated_at=evt.timestamp,
-                    )
+        def link(source: KnowledgeNode, target_id: str, relation: str, weight: float, source_id: Optional[str] = None) -> None:
+            ctx.store.upsert_edge(
+                KnowledgeEdge(
+                    source_node_id=source_id or source.node_id,
+                    target_node_id=target_id,
+                    relation=relation,
+                    weight=weight,
+                    evidence_event_ids=[evt.event_id],
+                    updated_at=evt.timestamp,
                 )
+            )
 
-        if ctx.active_episode and len(ctx.active_episode.entities) > 1:
-            rel_label = {
-                EventKind.REPO_CLONE: "SELECTED_FOR_CLONE",
-                EventKind.AGENT_ASK: "QUERIED_IN_EPISODE",
-                EventKind.DECISION: "INFORMED_DECISION",
-                EventKind.DOMAIN_GOAL: "ALIGNED_WITH_GOAL",
-            }.get(evt.kind, "EPISODE_SEQUENCE")
-            weight = 1.6 if evt.kind in (EventKind.REPO_CLONE, EventKind.DECISION) else 0.75
+        # En kant skapas bara för det händelsen själv visar. Tre slag:
+        primary_key = primary_entity_key(ctx.extracted_entities)
+        primary = local.get(primary_key) if primary_key else None
 
-            for prev_title in ctx.active_episode.entities[-5:]:
-                for prefix in ("repo:", "project:", "concept:", "goal:"):
-                    key = f"{prefix}{prev_title.lower()}"
-                    ref = ctx.store.get_node_ref(key) if key not in local else None
-                    prev_id = local[key].node_id if key in local else (ref["node_id"] if ref else None)
-                    if prev_id:
-                        for cur_node in touched:
-                            if prev_id != cur_node.node_id:
-                                ctx.store.upsert_edge(
-                                    KnowledgeEdge(
-                                        source_node_id=prev_id,
-                                        target_node_id=cur_node.node_id,
-                                        relation=rel_label,
-                                        weight=weight,
-                                        evidence_event_ids=[evt.event_id],
-                                        updated_at=evt.timestamp,
-                                    )
-                                )
+        # 1. Samförekomst: entiteterna stod i samma händelse. Vid många entiteter kopplas var och en
+        #    till händelsens främsta kort i stället för till alla andra.
+        if len(touched) <= self.MAX_PAIRWISE_ENTITIES:
+            pairs = [(touched[i], touched[j]) for i in range(len(touched)) for j in range(i + 1, len(touched))]
+        else:
+            pairs = [(primary, other) for other in touched if primary is not None and other is not primary]
+        for left, right in pairs:
+            src_id, tgt_id = sorted([left.node_id, right.node_id])
+            link(left, tgt_id, "CO_OCCURRED_IN_EVENT", 1.0, source_id=src_id)
+
+        # 2. Handling: händelsen säger vad som gjordes med vad (t.ex. ett repo klonades in i ett projekt).
+        action = self.ACTION_RELATIONS.get(evt.kind)
+        if action is not None:
+            subject_type, relation, weight = action
+            for subject in touched:
+                if subject.node_type != subject_type:
+                    continue
+                for project in touched:
+                    if project.node_type == NodeType.PROJECT and project is not subject:
+                        link(subject, project.node_id, relation, weight)
+
+        # 3. Följd: steget närmast före i samma episod handlade om ett annat kort.
+        previous_key = ctx.previous_primary_key
+        if primary is not None and previous_key and previous_key != primary.canonical_key:
+            ref = None if previous_key in local else ctx.store.get_node_ref(previous_key)
+            previous_id = local[previous_key].node_id if previous_key in local else (ref["node_id"] if ref else None)
+            if previous_id:
+                link(primary, primary.node_id, "FOLLOWED_BY", 0.75, source_id=previous_id)
 
         # Centraliteten räknas om i underhållet (hela grafen). Här används kortets senast kända värde;
         # ett nytt kort har 0 tills nästa underhåll.
@@ -486,7 +531,7 @@ class KnowledgeDistillationStep(IngestStep):
             )
             newly_canonical = newly_canonical or (before < threshold <= node.usefulness.composite_score)
             node.is_evergreen = node.usefulness.composite_score >= ctx.config.evergreen_threshold
-            ctx.store.upsert_node(node)
+            ctx.store.upsert_node(node, reindex=reindex[node.canonical_key])
 
         ctx.touched_nodes = touched
 

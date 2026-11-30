@@ -96,9 +96,11 @@ def build_v1_database(path: str, steps_json: str | None = None) -> None:
         ("node_p", "project:context_studio", "context_studio", "project", "text utan känd händelse", "[]", "[]", TS, TS, usefulness),
     )
     conn.execute(
-        "INSERT INTO knowledge_edges VALUES ('edge_1', 'node_p', 'node_u', 'SELECTED_FOR_CLONE', 3.2, '[\"evt_a\", \"evt_b\"]', ?)", (TS,)
+        "INSERT INTO knowledge_edges VALUES ('edge_1', 'node_p', 'node_u', 'CO_OCCURRED_IN_EVENT', 3.2, '[\"evt_a\", \"evt_b\"]', ?)", (TS,)
     )
-    conn.execute("INSERT INTO knowledge_edges VALUES ('edge_2', 'node_u', 'node_p', 'EPISODE_SEQUENCE', 1.0, '[]', ?)", (TS,))
+    conn.execute("INSERT INTO knowledge_edges VALUES ('edge_2', 'node_u', 'node_p', 'CO_OCCURRED_IN_EVENT', 1.0, '[]', ?)", (TS,))
+    # En kant av det slag som v1 satte efter händelsetyp på hela episoden. Den påstår mer än någon händelse visar.
+    conn.execute("INSERT INTO knowledge_edges VALUES ('edge_3', 'node_p', 'node_u', 'SELECTED_FOR_CLONE', 1.6, '[\"evt_a\"]', ?)", (TS,))
     conn.execute("UPDATE events SET url = 'https://example.com/doc', tags_json = '[\"spreadsheet\"]' WHERE event_id = 'evt_a'")
     # Som i en riktig v1-databas: varje händelse som rörde kortet lade sin app på det och bar dess adress.
     conn.execute("UPDATE events SET url = 'https://github.com/dream-num/univer' WHERE event_id IN ('evt_b', 'evt_c')")
@@ -170,7 +172,7 @@ class TestMigrationFromV1(unittest.TestCase):
             self.assertEqual(project.claims[0].source_event_ids, ["legacy:node_p"])
 
             edges = {r["edge_id"]: r["weight"] for r in store._conn.execute("SELECT edge_id, weight FROM knowledge_edges")}
-            self.assertEqual(edges, {"edge_1": 3.2, "edge_2": 1.0})
+            self.assertEqual(edges, {"edge_1": 3.2, "edge_2": 1.0})  # edge_3 påstod en kloning som ingen händelse visade
             sources = sorted(tuple(r) for r in store._conn.execute("SELECT edge_id, event_id, weight FROM edge_sources"))
             self.assertEqual(sources, [("edge_1", "evt_a", 1.6), ("edge_1", "evt_b", 1.6), ("edge_2", "legacy:edge_2", 1.0)])
 
@@ -345,6 +347,36 @@ class TestProvenance(StoreV2TestCase):
         self.assertEqual(node.summary, "Tittar på univer")
         self.assertEqual(node.facts, ["[status] Klonar https://github.com/dream-num/univer"])
         self.assertEqual(node.open_questions, ["Vad är univer?"])
+
+    def test_edges_only_say_what_the_event_shows(self) -> None:
+        """
+        Ett repo som bara skymtats i samma episod får aldrig en kant som säger att det klonats.
+        Klonen ger en kant mellan just det klonade repot och projektet, och följden mellan steg
+        går från föregående stegs främsta kort till detta stegs.
+        """
+        self.ingest(content="Går in på https://github.com/meta/astryx", url="https://github.com/meta/astryx")
+        self.ingest(
+            source_type=ContextSourceType.IDE, kind=EventKind.REPO_CLONE, app_name="devin_ide", workspace="context_studio",
+            content="Klonar https://github.com/dream-num/univer",
+        )
+        store = self.engine.store
+        ids = {key: store.get_node_by_key(key).node_id for key in ("repo:meta/astryx", "repo:dream-num/univer", "project:context_studio")}
+        names = {v: k for k, v in ids.items()}
+        edges = sorted(
+            (names[r["source_node_id"]], r["relation"], names[r["target_node_id"]])
+            for r in store._conn.execute("SELECT source_node_id, relation, target_node_id FROM knowledge_edges")
+        )
+        co_pair = tuple(sorted([ids["repo:dream-num/univer"], ids["project:context_studio"]]))
+        self.assertEqual(
+            edges,
+            sorted([
+                (names[co_pair[0]], "CO_OCCURRED_IN_EVENT", names[co_pair[1]]),
+                ("repo:dream-num/univer", "CLONED_INTO", "project:context_studio"),
+                ("repo:meta/astryx", "FOLLOWED_BY", "repo:dream-num/univer"),
+            ]),
+        )
+        steps = store.get_latest_episode("s").steps
+        self.assertEqual([s.primary_key for s in steps], ["repo:meta/astryx", "repo:dream-num/univer"])
 
     def test_urls_tags_step_entities_and_debts_carry_their_event(self) -> None:
         res = self.ingest(

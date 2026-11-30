@@ -170,18 +170,25 @@ class ContextEngine:
         return report
 
     def _rescore_all(self, now: Optional[datetime] = None) -> int:
+        """
+        Räkna om centralitet och poäng för alla kort. Bara poäng och nivå skrivs, i en transaktion;
+        påståenden och sökindex berörs inte. Kort vars poäng inte ändrats skrivs inte alls.
+        """
         all_nodes = self.store.get_all_nodes()
         cent = GraphCentralityCalculator.compute(
             [n.node_id for n in all_nodes],
             self.store.get_all_edge_tuples(),
         )
+        moment = now or utc_now()
+        changed: List[KnowledgeNode] = []
         for node in all_nodes:
-            deg = self.store.get_node_degree(node.node_id)
-            node.usefulness = self.scorer.score(
-                node, degree=deg, centrality=cent.get(node.node_id, 0.0), now=now or utc_now()
-            )
+            before = (node.usefulness, node.is_evergreen)
+            deg = self.store.get_node_degree(node.node_id, cap=4)  # poängen räknar högst fyra kanter
+            node.usefulness = self.scorer.score(node, degree=deg, centrality=cent.get(node.node_id, 0.0), now=moment)
             node.is_evergreen = node.usefulness.composite_score >= self.config.evergreen_threshold
-            self.store.upsert_node(node)
+            if (node.usefulness, node.is_evergreen) != before:
+                changed.append(node)
+        self.store.update_scores(changed)
         return len(all_nodes)
 
     def _sync_memory_files(self) -> None:
@@ -253,7 +260,18 @@ class ContextEngine:
         return result
 
     def ingest_sync(self, event: RawContextEvent) -> IngestPipelineResult:
+        """
+        Synkront intag, från vilken tråd som helst. Pipelinens steg väntar aldrig på asynkron I/O, så
+        korutinen drivs direkt utan händelseloop. Skulle ett eget steg ändå göra det avbryts försöket
+        (transaktionen rullas tillbaka) och händelsen körs om i en händelseloop.
+        """
         with self.lock:
+            coro = self.ingest(event)
+            try:
+                coro.send(None)
+            except StopIteration as done:
+                return done.value
+            coro.close()
             return asyncio.run(self.ingest(event))
 
     def poll_collector(self, collector: CollectorProtocol) -> List[IngestPipelineResult]:
