@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .migrations import V2_TABLES_SQL, migrate_v1_to_v2
 from .models import (
+    GENERATED_SESSION_RE,
     MAX_SOURCES_PER_CLAIM,
     Claim,
     ClaimKind,
@@ -179,6 +180,14 @@ class SQLiteContextKnowledgeStore:
     );
     CREATE INDEX IF NOT EXISTS idx_debt_open ON communication_debt(resolved, debt_score DESC);
 
+    CREATE TABLE IF NOT EXISTS collector_state (
+        collector TEXT NOT NULL,
+        state_key TEXT NOT NULL,
+        state_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (collector, state_key)
+    );
+
     CREATE TABLE IF NOT EXISTS capture_policy_state (
         policy_key TEXT PRIMARY KEY,
         policy_json TEXT NOT NULL,
@@ -202,12 +211,14 @@ class SQLiteContextKnowledgeStore:
     );
     """ + V2_TABLES_SQL
 
+    # v6: insamlare har ett minne mellan starter (collector_state). Nycklar och värden är kontrollsummor,
+    #     så tabellen bär ingen fångad text.
     # v5: steg bär nyckeln till sitt främsta kort, och kanter skapas bara för det händelsen visar.
     #     Äldre kanter som påstod mer än så (relationen sattes efter händelsetyp på hela episoden) tas bort.
     # v4: flaggan events.compacted betyder "innehållet tömt" och ingenting annat.
     # v3: FTS-raderna har ett radnummer härlett ur kortets eller episodens id, så att en rad kan
     # bytas utan att hela indexet genomsöks.
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     # Relationer från v1–v4 som sattes efter händelsetyp på alla entiteter i episoden. De påstod saker
     # som ingen händelse visade (t.ex. att ett repo som bara skymtats valts för kloning).
@@ -226,6 +237,7 @@ class SQLiteContextKnowledgeStore:
         self._conn.row_factory = sqlite3.Row
         # Händelserna som den senaste rensningen tog bort (för städning av dagsloggen).
         self.last_purged_event_ids: List[str] = []
+        self._purge_needles: List[str] = []
         self._tx_depth = 0
         try:
             self._init_schema()
@@ -362,6 +374,27 @@ class SQLiteContextKnowledgeStore:
                 raise
             else:
                 self._conn.execute(f"RELEASE {name}")
+
+    def latest_generated_session(self) -> Optional[Tuple[str, datetime]]:
+        """Senaste sessionen som motorn skapat, och tidpunkten för dess senaste händelse."""
+        row = self._conn.execute(
+            "SELECT session_id, timestamp FROM events WHERE session_id GLOB 'ses_[0-9a-f]*' ORDER BY timestamp DESC LIMIT 1"
+        ).fetchone()
+        return (row["session_id"], datetime.fromisoformat(row["timestamp"])) if row else None
+
+    def get_collector_state(self, collector: str, state_key: str) -> Optional[str]:
+        row = self._conn.execute(
+            "SELECT state_value FROM collector_state WHERE collector = ? AND state_key = ?", (collector, state_key)
+        ).fetchone()
+        return row["state_value"] if row else None
+
+    def set_collector_state(self, collector: str, values: Dict[str, str]) -> None:
+        with self._transaction():
+            self._conn.executemany(
+                "INSERT INTO collector_state (collector, state_key, state_value, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(collector, state_key) DO UPDATE SET state_value = excluded.state_value, updated_at = excluded.updated_at",
+                [(collector, key, value, utc_now().isoformat()) for key, value in values.items()],
+            )
 
     def has_event(self, event_id: str) -> bool:
         return self._conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone() is not None
@@ -1186,14 +1219,45 @@ class SQLiteContextKnowledgeStore:
         "edge_sources": ("edge_id", "event_id"),
         "step_events": ("step_id", "event_id"),
         "capture_policy_state": ("policy_key", "policy_json", "updated_at"),
+        "collector_state": ("collector", "state_key", "state_value", "updated_at"),
     }
 
-    def _rows_containing(self, table: str, key: str, patterns: Sequence[str]) -> List[str]:
-        """Nyckeln för varje rad i ``table`` där någon textkolumn matchar något av mönstren."""
-        columns = self.PURGE_TEXT_COLUMNS[table]
-        clause = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns for _ in patterns)
-        params = [pattern for _ in columns for pattern in patterns]
-        return [r[0] for r in self._conn.execute(f"SELECT {key} FROM {table} WHERE {clause}", params).fetchall() if r[0]]
+    _SESSION_COLUMNS = {"events": "session_id", "episodes": "session_id", "knowledge_nodes": "sessions_seen_json"}
+    _NODE_IDENTITY_COLUMNS = ("title", "canonical_key")
+
+    def _rows_containing(
+        self, table: str, key: str, patterns: Sequence[str], only: Optional[Sequence[str]] = None
+    ) -> List[str]:
+        """
+        Nyckeln för varje rad i ``table`` där någon textkolumn matchar något av mönstren.
+
+        Kolumner med sessions-id:n prövas för sig: ett id som motorn själv skapat är ingen fångad
+        text och ger aldrig träff. Annars skulle en sökning på "ses" radera allt.
+        """
+        wanted = list(only) if only is not None else list(self.PURGE_TEXT_COLUMNS[table])
+        session_col = self._SESSION_COLUMNS.get(table)
+        if session_col not in wanted:
+            session_col = None
+        columns = [c for c in wanted if c != session_col]
+        found: List[str] = []
+        if columns:
+            clause = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns for _ in patterns)
+            params = [pattern for _ in columns for pattern in patterns]
+            found += [r[0] for r in self._conn.execute(f"SELECT {key} FROM {table} WHERE {clause}", params).fetchall()]
+        if session_col:
+            clause = " OR ".join(f"{session_col} LIKE ? ESCAPE '\\'" for _ in patterns)
+            rows = self._conn.execute(f"SELECT {key}, {session_col} FROM {table} WHERE {clause}", list(patterns)).fetchall()
+            for row in rows:
+                value = row[1] or ""
+                names = json.loads(value) if session_col.endswith("_json") else [value]
+                if any(
+                    needle in str(name).lower()
+                    for name in names
+                    if not GENERATED_SESSION_RE.match(str(name))
+                    for needle in self._purge_needles
+                ):
+                    found.append(row[0])
+        return [f for f in dict.fromkeys(found) if f]
 
     def _select_in(self, sql: str, ids: Sequence[str]) -> List[str]:
         """Kör ``sql`` (med ``{ph}`` för id-listan) i omgångar och samla första kolumnen."""
@@ -1226,6 +1290,7 @@ class SQLiteContextKnowledgeStore:
         as_json = json.dumps(text, ensure_ascii=False)[1:-1]
         if as_json != text:
             patterns.append(like(as_json))
+        self._purge_needles = [text.lower()]
 
         def steps_to_remove() -> List[str]:
             # Bara stegen som själva bär texten. Episodens titel, entiteter och sammanfattning härleds ur
@@ -1238,14 +1303,31 @@ class SQLiteContextKnowledgeStore:
         claim_ids = self._rows_containing("claims", "claim_id", patterns)
         claim_ids += self._select_in(
             "SELECT claim_id FROM claims WHERE node_id IN ({ph})",
-            self._rows_containing("knowledge_nodes", "node_id", patterns),
+            # Bara kortets namn och nyckel. Listorna över appar och sessioner härleds ur händelserna och
+            # räknas om; en träff där får aldrig dra med sig kortets övriga händelser.
+            self._rows_containing("knowledge_nodes", "node_id", patterns, only=self._NODE_IDENTITY_COLUMNS),
         )
         event_ids |= set(self._select_in("SELECT event_id FROM claim_sources WHERE claim_id IN ({ph})", claim_ids))
         report = self.purge_events(sorted(i for i in event_ids if not i.startswith("legacy:")))
 
         # 2. Det som fortfarande matchar hängde inte på någon lagrad händelse och tas bort direkt.
-        for node_id in self._rows_containing("knowledge_nodes", "node_id", patterns):
+        for node_id in self._rows_containing("knowledge_nodes", "node_id", patterns, only=self._NODE_IDENTITY_COLUMNS):
             self._delete_node_rows(node_id, report)
+        # Kort där texten bara står kvar i listan över appar eller sessioner: posten stryks, kortet står kvar.
+        for node_id in self._rows_containing("knowledge_nodes", "node_id", patterns):
+            row = conn.execute(
+                "SELECT sources_seen_json, sessions_seen_json FROM knowledge_nodes WHERE node_id = ?", (node_id,)
+            ).fetchone()
+            kept = [
+                json.dumps(
+                    [item for item in json.loads(row[col] or "[]") if not any(n in str(item).lower() for n in self._purge_needles)],
+                    ensure_ascii=False,
+                )
+                for col in ("sources_seen_json", "sessions_seen_json")
+            ]
+            conn.execute(
+                "UPDATE knowledge_nodes SET sources_seen_json = ?, sessions_seen_json = ? WHERE node_id = ?", (*kept, node_id)
+            )
         leftover_claims = self._rows_containing("claims", "claim_id", patterns)
         touched_nodes = self._select_in("SELECT node_id FROM claims WHERE claim_id IN ({ph})", leftover_claims)
         for chunk in self._chunks(leftover_claims):

@@ -19,6 +19,7 @@ Endpoints:
   POST /policy/purge   -> Rensa retroaktivt det som blockeras, i alla lager. Med {"text": "..."}: allt som innehåller texten
   POST /kb/delete      -> Ta bort ett kort med påståenden och kanter
   POST /ingest         -> Ta emot RawContextEvent i realtid
+  POST /note           -> Egen anteckning: {kind: decision|pitfall|goal|note, text, workspace, actor, tags}
   POST /assemble       -> Montera tokenbudgeterat ContextPacket för valt läge
   GET  /kb/search?q=.. -> FTS5-sökning i kunskapsbasen
   GET  /kb/top         -> Högst värderade kunskapsnoder
@@ -216,6 +217,16 @@ def create_http_server(
                                 "rendered_prompt": packet.render_prompt(),
                             },
                         )
+
+                    elif path == "/note":
+                        result = engine.note(
+                            str(body.get("kind", "note")),
+                            str(body.get("text", "")),
+                            workspace=body.get("workspace"),
+                            actor=str(body.get("actor", "user")),
+                            tags=list(body.get("tags", [])),
+                        )
+                        self._send_json(200, result.to_dict())
 
                     elif path == "/policy/toggle":
                         if "rule_id" in body:

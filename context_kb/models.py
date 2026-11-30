@@ -9,6 +9,7 @@ i databas, pipeline, policy-motor, kommunikationsskuldsrevisor, HTTP-API och CLI
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
@@ -87,6 +88,13 @@ class VerificationStatus(str, Enum):
     AGENT_CLAIMED = "claimed"
     ASSUMED = "assumed"
     SUPERSEDED = "superseded"
+
+
+# Sessionsnamn som betyder "motorn bestämmer". Insamlare anger ingen egen session; de äldre fasta
+# namnen står med så att befintliga insamlare och tillägg fungerar oförändrade.
+AUTO_SESSION_IDS = frozenset({"", "auto", "default_session", "desktop_session", "browser_live"})
+# Ett sessions-id som motorn skapat: ses_ + 12 hextecken. Det är ingen fångad text.
+GENERATED_SESSION_RE = re.compile(r"^ses_[0-9a-f]{12}$")
 
 
 class ClaimKind(str, Enum):

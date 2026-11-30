@@ -225,8 +225,14 @@ class PersistEventStep(IngestStep):
 class EntityAndSignalExtractionStep(IngestStep):
     """Extraherar kanoniska entiteter och stöder valfri SIE-X-extractor."""
 
-    GITHUB_REPO_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
-    SKIP_GH_ROOTS = frozenset({"trending", "topics", "search", "explore", "settings", "login", "notifications"})
+    # Fångar både https://github.com/ägare/repo och git@github.com:ägare/repo(.git).
+    GITHUB_REPO_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
+    # Första ledet i adresser som inte är repon.
+    SKIP_GH_ROOTS = frozenset({
+        "trending", "topics", "search", "explore", "settings", "login", "notifications", "orgs", "features",
+        "marketplace", "sponsors", "apps", "about", "pricing", "collections", "users", "enterprise", "new",
+        "codespaces", "pulls", "issues", "account", "organizations", "join", "site", "security",
+    })
 
     def __init__(self, siex_extractor: Optional[Any] = None) -> None:
         super().__init__(name="EntityAndSignalExtractionStep")
@@ -242,6 +248,8 @@ class EntityAndSignalExtractionStep(IngestStep):
 
         for m in self.GITHUB_REPO_RE.finditer(combined):
             slug = m.group(1).rstrip("/.,;:!?").lower()
+            if slug.endswith(".git"):
+                slug = slug[:-4]
             if slug.split("/")[0] not in self.SKIP_GH_ROOTS:
                 entities[f"repo:{slug}"] = (slug, NodeType.REPOSITORY)
 

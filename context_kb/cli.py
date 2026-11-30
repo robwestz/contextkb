@@ -146,6 +146,14 @@ def build_parser() -> argparse.ArgumentParser:
     m_sub = p_mode.add_subparsers(dest="mode_cmd", required=True)
     m_sub.add_parser("list", help="Lista samtliga användningssätt")
 
+    # note
+    p_note = sub.add_parser("note", help="Anteckna ett beslut, en fallgrop, ett mål eller en fri anteckning")
+    p_note.add_argument("kind", choices=["decision", "pitfall", "goal", "note"])
+    p_note.add_argument("text")
+    p_note.add_argument("--workspace", default=None, help="Projektet anteckningen gäller")
+    p_note.add_argument("--actor", default="user", help="'user' eller 'agent:<namn>'; en agents anteckning lagras som påstående")
+    p_note.add_argument("--tag", action="append", default=[])
+
     # token
     sub.add_parser("token", help="Skriv ut API-nyckeln som tillägget och skript ska skicka till HTTP-bryggan")
 
@@ -327,6 +335,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(engine.registry.describe())
             return 0
 
+        if args.command == "note":
+            res = engine.note(args.kind, args.text, workspace=args.workspace, actor=args.actor, tags=args.tag)
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if res.accepted else 2
+
         if args.command == "token":
             print(engine.api_token())
             return 0
@@ -347,7 +360,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             t.start()
             collectors = [WindowsActiveWindowCollector()]
             if args.git_root:
-                collectors.append(GitWorkspaceCollector(args.git_root))
+                collectors.append(GitWorkspaceCollector(args.git_root, memory=engine.collector_memory("git_workspace")))
             print(f"ContextKB watch aktivt: HTTP http://{args.host}:{args.port} + {len(collectors)} lokala insamlare (Ctrl+C avslutar)")
             print("Alla anrop kräver token. Kör 'ctxkb token' och klistra in den i tilläggets inställningar.")
             # Underhållet (centralitet, poäng, livslängd, minnesfiler) körs vid start och därefter med jämna mellanrum.

@@ -29,6 +29,9 @@ python -m context_kb token
 # 4. Ställ en snabbfråga mot presens-kontexten (redo att pipa in i Claude/Gemini CLI)
 python -m context_kb ask "Vad kan univer användas till?" --mode present_quick_ask
 
+# 4b. Anteckna ett beslut, en fallgrop eller ett mål (en agent anger --actor agent:<namn>)
+python -m context_kb note decision "Vi använder SQLite som lager" --workspace context_studio
+
 # 5. Granska en agentplan/README innan kodagenten får köra
 python -m context_kb audit-handoff architecture_plan.md --workspace context_studio
 

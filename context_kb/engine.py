@@ -6,6 +6,7 @@ ContextEngine — sammanhållen huvudfasad för hela kontextdatabasen och kunska
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import secrets
 import threading
@@ -18,9 +19,11 @@ from .config import ContextEngineConfig, get_config
 from .contracts import CollectorProtocol, ContextBlockProtocol, KnowledgeStoreProtocol
 from .memory_files import MemoryFileManager
 from .models import (
+    AUTO_SESSION_IDS,
     CommunicationDebtRecord,
     ContextPacket,
     ContextSourceType,
+    EventKind,
     HandoffContract,
     KnowledgeNode,
     RawContextEvent,
@@ -46,6 +49,22 @@ from .store import SQLiteContextKnowledgeStore
 from .usefulness import GraphCentralityCalculator, UsefulnessScorer
 
 
+class CollectorMemory:
+    """En insamlares minne mellan starter, lagrat genom motorn."""
+
+    def __init__(self, engine: "ContextEngine", collector: str) -> None:
+        self._engine = engine
+        self._collector = collector
+
+    def get(self, key: str) -> Optional[str]:
+        with self._engine.lock:
+            return self._engine.store.get_collector_state(self._collector, key)
+
+    def set_many(self, values: Dict[str, str]) -> None:
+        with self._engine.lock:
+            self._engine.store.set_collector_state(self._collector, values)
+
+
 class ContextEngine:
     """Fasad som knyter ihop lagring, policy, pipeline, användbarhetsmotor, comm-debt och lägen."""
 
@@ -62,6 +81,7 @@ class ContextEngine:
         self.lock = threading.RLock()
         self._api_token: Optional[str] = None
         self._policy_stamp: Optional[str] = None
+        self._session: Optional[tuple] = None
         self.last_purge_report: Dict[str, int] = {}
         resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
         resolved_mem = memory_dir if memory_dir is not None else (
@@ -222,6 +242,66 @@ class ContextEngine:
 
     # -- Ingestion --
 
+    def _assign_session(self, event: RawContextEvent) -> None:
+        """
+        Ge händelsen dess session. En session är ett sammanhängande arbetspass: den fortsätter så
+        länge händelserna kommer tätare än ``session_gap_minutes`` och gäller alla insamlare
+        gemensamt. Ett sessionsnamn som anroparen själv valt lämnas orört.
+        """
+        if event.session_id not in AUTO_SESSION_IDS:
+            return
+        if self._session is None:
+            self._session = self.store.latest_generated_session()
+        gap = timedelta(minutes=self.config.session_gap_minutes)
+        if self._session is not None and abs(event.timestamp - self._session[1]) <= gap:
+            session_id, last = self._session
+            self._session = (session_id, max(last, event.timestamp))
+        else:
+            session_id = "ses_" + hashlib.sha1(event.timestamp.isoformat().encode("utf-8")).hexdigest()[:12]
+            self._session = (session_id, event.timestamp)
+        event.session_id = session_id
+
+    NOTE_KINDS = {
+        "decision": EventKind.DECISION,
+        "pitfall": EventKind.ERROR_SEEN,
+        "goal": EventKind.DOMAIN_GOAL,
+        "note": EventKind.NOTE,
+    }
+
+    def note(
+        self,
+        kind: str,
+        text: str,
+        workspace: Optional[str] = None,
+        actor: str = "user",
+        tags: Sequence[str] = (),
+    ) -> IngestPipelineResult:
+        """
+        Egen anteckning: ett beslut, en fallgrop, ett mål eller en fri anteckning. Går genom samma
+        grind och pipeline som allt annat. En agent anger ``actor="agent:<namn>"``; dess påståenden
+        lagras då som ``claimed`` och dina som ``observed``.
+        """
+        if kind not in self.NOTE_KINDS:
+            raise ValueError(f"Okänt slag {kind!r}. Välj bland: {', '.join(sorted(self.NOTE_KINDS))}.")
+        if not text.strip():
+            raise ValueError("Anteckningen saknar text.")
+        return self.ingest_sync(
+            RawContextEvent(
+                session_id="auto",
+                source_type=ContextSourceType.CHAT_AGENT if actor.startswith("agent:") else ContextSourceType.SYSTEM,
+                kind=self.NOTE_KINDS[kind],
+                app_name="ctxkb_note",
+                workspace=workspace,
+                content=text.strip(),
+                actor=actor,
+                tags=[t for t in tags if t.strip()],
+            )
+        )
+
+    def collector_memory(self, collector: str) -> "CollectorMemory":
+        """Minne mellan starter för en insamlare. Det enda en insamlare får spara, och bara genom motorn."""
+        return CollectorMemory(self, collector)
+
     def _save_policy(self) -> None:
         self.store.save_policy(self.policy)
         self._policy_stamp = self.store.policy_updated_at()
@@ -241,6 +321,7 @@ class ContextEngine:
         eller ingenting av den. Minnesfilerna skrivs först när transaktionen är genomförd.
         """
         self._refresh_policy()
+        self._assign_session(event)
         ctx = IngestPipelineContext(
             event=event,
             store=self.store,
@@ -277,7 +358,14 @@ class ContextEngine:
     def poll_collector(self, collector: CollectorProtocol) -> List[IngestPipelineResult]:
         # Insamlaren läser utanför låset (den kan vänta på git eller Win32); intaget sker under det.
         events = collector.poll()
-        return [self.ingest_sync(evt) for evt in events]
+        results = [self.ingest_sync(evt) for evt in events]
+        # Först när händelserna är mottagna får insamlaren spara att den sett dem. Kastar intaget
+        # kommer händelserna igen vid nästa avläsning.
+        acknowledge = getattr(collector, "acknowledge", None)
+        if callable(acknowledge):
+            with self.lock:
+                acknowledge()
+        return results
 
     # -- Knowledge Base: feedback, förklaring & underhåll --
 

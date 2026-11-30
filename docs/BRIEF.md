@@ -68,7 +68,8 @@ Kort översikt över vad som ska byggas och vad varje del måste resultera i. De
 
 ## 5. Beroenden
 
-- Insamlare får bara skapa händelser. De skriver aldrig i lagret.
+- Insamlare får bara skapa händelser. Det enda de får spara är sitt eget minne mellan starter, genom motorn och utan fångad text.
+- Insamlare anger ingen session. Motorn delar in händelserna i arbetspass.
 - Bara `store.py` rör databasen.
 - Filer skrivs först när händelsens transaktion är genomförd.
 - `cli.py`, `server.py` och `ui/` går genom `engine.py`.
