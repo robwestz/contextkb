@@ -100,6 +100,11 @@ def build_v1_database(path: str, steps_json: str | None = None) -> None:
     )
     conn.execute("INSERT INTO knowledge_edges VALUES ('edge_2', 'node_u', 'node_p', 'EPISODE_SEQUENCE', 1.0, '[]', ?)", (TS,))
     conn.execute("UPDATE events SET url = 'https://example.com/doc', tags_json = '[\"spreadsheet\"]' WHERE event_id = 'evt_a'")
+    # Som i en riktig v1-databas: varje händelse som rörde kortet lade sin app på det och bar dess adress.
+    conn.execute("UPDATE events SET url = 'https://github.com/dream-num/univer' WHERE event_id IN ('evt_b', 'evt_c')")
+    conn.execute(
+        "UPDATE knowledge_nodes SET sources_seen_json = '[\"chrome\", \"devin_ide\", \"ask_agent\"]' WHERE node_id = 'node_u'"
+    )
     conn.execute(
         "UPDATE knowledge_nodes SET related_urls_json = ?, tags_json = ? WHERE node_id = 'node_u'",
         (json.dumps(["https://github.com/dream-num/univer", "https://example.com/doc"]), json.dumps(["spreadsheet", "utan-källa"])),
@@ -203,6 +208,59 @@ class TestMigrationFromV1(unittest.TestCase):
             self.assertEqual(node.occurrence_count, 3)
         finally:
             engine.close()
+
+    def test_identical_text_in_two_projects_keeps_separate_sources(self) -> None:
+        """
+        Två projekt med ordagrant samma händelsetext får var sin källa. Rensas det ena projektets
+        händelse står det andra projektets kort orört.
+        """
+        build_v1_database(self.path)
+        conn = sqlite3.connect(self.path)
+        usefulness = UsefulnessBreakdown().model_dump_json()
+        for suffix, session, stamp in (("a", "sess_a", "2026-11-21T09:00:00+00:00"), ("b", "sess_b", "2026-11-22T09:00:00+00:00")):
+            conn.execute(
+                "INSERT INTO events (event_id, timestamp, session_id, source_type, kind, app_name, workspace, content, actor, tags_json, metadata_json) "
+                "VALUES (?, ?, ?, 'ide', 'code_context', 'vscode', ?, 'Kör testerna', 'user', '[]', '{}')",
+                (f"evt_same_{suffix}", stamp, session, f"proj_{suffix}"),
+            )
+            conn.execute(
+                "INSERT INTO knowledge_nodes VALUES (?, ?, ?, 'project', 'Kör testerna', ?, '[]', '[]', '[\"vscode\"]', ?, '[]', 'observed', "
+                "1, 0, 0, 0, 0, ?, ?, ?, 0.5, 'active', 0)",
+                (
+                    f"node_{suffix}", f"project:proj_{suffix}", f"proj_{suffix}",
+                    json.dumps(["[code_context@vscode] Kör testerna"]), json.dumps([session]), stamp, stamp, usefulness,
+                ),
+            )
+        # Ett tredje kort där två händelser passar lika bra: källan lämnas okänd hellre än gissad.
+        for n in (1, 2):
+            conn.execute(
+                "INSERT INTO events (event_id, timestamp, session_id, source_type, kind, app_name, workspace, content, actor, tags_json, metadata_json) "
+                "VALUES (?, '2026-11-23T09:00:00+00:00', 'sess_c', 'ide', 'note', 'vscode', 'proj_c', 'Tvetydig text', 'user', '[]', '{}')",
+                (f"evt_twin_{n}",),
+            )
+        conn.execute(
+            "INSERT INTO knowledge_nodes VALUES ('node_c', 'project:proj_c', 'proj_c', 'project', 'Tvetydig text', '[]', '[]', '[]', "
+            "'[\"vscode\"]', '[\"sess_c\"]', '[]', 'observed', 2, 0, 0, 0, 0, '2026-11-23T09:00:00+00:00', '2026-11-23T09:00:00+00:00', ?, 0.5, 'active', 0)",
+            (usefulness,),
+        )
+        conn.commit()
+        conn.close()
+
+        store = SQLiteContextKnowledgeStore(self.path)
+        try:
+            for suffix in ("a", "b"):
+                node = store.get_node_by_key(f"project:proj_{suffix}")
+                self.assertEqual({c.kind: c.source_event_ids for c in node.claims},
+                                 {ClaimKind.SEEN: [f"evt_same_{suffix}"], ClaimKind.STATE: [f"evt_same_{suffix}"]})
+            self.assertEqual(store.get_node_by_key("project:proj_c").claims[0].source_event_ids, ["legacy:node_c"])
+
+            store.purge_events(["evt_same_a"])
+            self.assertIsNone(store.get_node_by_key("project:proj_a"))
+            survivor = store.get_node_by_key("project:proj_b")
+            self.assertEqual(survivor.summary, "Kör testerna")
+            self.assertEqual(len(survivor.claims), 2)
+        finally:
+            store.close()
 
     def test_failed_migration_leaves_v1_untouched(self) -> None:
         build_v1_database(self.path, steps_json="{trasig json")

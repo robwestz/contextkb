@@ -167,6 +167,83 @@ class TestTextPurgeAndCardDelete(PurgeTestCase):
         self.assertEqual(project.facts, [])
         self.assertEqual(project.summary, "vanlig sida om sqlite")
 
+    def test_every_text_column_is_covered_or_exempt(self) -> None:
+        """
+        Varje textkolumn i schemat ska antingen sökas av fritextrensningen eller vara uttryckligen
+        undantagen. En ny tabell eller kolumn fäller testet tills någon har tagit ställning.
+        """
+        store = self.engine.store
+        tables = [
+            r[0]
+            for r in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'fts_%' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        undecided = []
+        for table in tables:
+            decided = set(store.PURGE_TEXT_COLUMNS.get(table, ())) | set(store.PURGE_TEXT_EXEMPT.get(table, ()))
+            for column in store._conn.execute(f"PRAGMA table_info({table})").fetchall():
+                if column["type"].upper() == "TEXT" and column["name"] not in decided:
+                    undecided.append(f"{table}.{column['name']}")
+        self.assertEqual(undecided, [])
+
+    def test_text_purge_searches_every_covered_column(self) -> None:
+        """En kanarie i varje sökt kolumn, en rad i taget: efter rensning finns den inte i någon fil."""
+        store = self.engine.store
+        keys = {"events": "event_id", "episode_steps": "step_id", "episodes": "episode_id", "claims": "claim_id",
+                "knowledge_nodes": "node_id", "communication_debt": "debt_id"}
+        self.ingest_secret(
+            kind=EventKind.AGENT_HANDOFF,
+            actor="agent:planner",
+            content="Följ planen och se README som vanligt.",
+            window_title="Plan",
+            url="https://example.com/plan",
+            tags=["handoff"],
+            metadata={"target_actor": "agent:coder", "artifact_lines": 300},
+        )
+        for table, columns in store.PURGE_TEXT_COLUMNS.items():
+            for column in columns:
+                canary = f"canarycol{abs(hash((table, column))) % 10**8}"
+                self.ingest(content=f"utfyllnad {table} {column}", tags=["x"], metadata={"k": "v"})
+                if table == "communication_debt":
+                    self.engine.store.save_comm_debt(self.engine.auditor.audit_text("se README som vanligt", workspace="proj"))
+                key = keys[table]
+                row = store._conn.execute(f"SELECT {key} FROM {table} ORDER BY rowid DESC LIMIT 1").fetchone()
+                self.assertIsNotNone(row, table)
+                value = f'["{canary}"]' if column.endswith("_json") else canary
+                if table == "knowledge_nodes" and column == "canonical_key":
+                    value = f"concept:{canary}"
+                store._conn.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?", (value, row[0]))
+                store._conn.commit()
+                self.assertTrue(files_containing(self.tmp.name, canary), f"{table}.{column}")
+                self.engine.purge_text(canary)
+                self.assertEqual(files_containing(self.tmp.name, canary), [], f"{table}.{column}")
+
+    def test_text_purge_reaches_debt_from_an_audited_file(self) -> None:
+        """En skuld som skapats genom granskning av en fil har ingen källhändelse men ska ändå gå att rensa."""
+        plan = Path(self.tmp.name) / "plan.md"
+        plan.write_text(
+            "\n".join([f"Steg {i}: uppdatera enligt private-project.py" for i in range(1, 140)] + ["se README som vanligt"]),
+            encoding="utf-8",
+        )
+        record = self.engine.audit_handoff_file(str(plan), workspace="proj")
+        self.assertNotEqual(record.verdict, "PASS")
+        self.assertIsNone(record.source_event_id)
+        self.assertTrue(files_containing(self.tmp.name + "/ctx.sqlite3", "private-project") or files_containing(self.tmp.name, "private-project"))
+
+        report = self.engine.purge_text("private-project")
+        self.assertEqual(report["debts"], 1)
+        self.assertEqual(self.engine.store.get_open_comm_debt(), [])
+        plan.unlink()  # granskad fil ligger utanför lagret; här kontrolleras bara ContextKB:s egna filer
+        self.assertEqual(files_containing(self.tmp.name, "private-project"), [])
+
+    def test_text_purge_finds_text_as_stored_inside_json(self) -> None:
+        """En Windows-sökväg lagras med dubblerade bakstreck i JSON-kolumner och ska hittas ändå."""
+        self.ingest(tags=[r"C:\hemligt\canarypath"])
+        self.assertTrue(files_containing(self.tmp.name, "canarypath"))
+        self.engine.purge_text(r"C:\hemligt\canarypath")
+        self.assertEqual(files_containing(self.tmp.name, "canarypath"), [])
+
     def test_text_purge_requires_three_characters(self) -> None:
         self.ingest()
         with self.assertRaises(ValueError):
@@ -247,6 +324,42 @@ class TestRetention(PurgeTestCase):
         self.add_secret_rule()
         self.assertEqual(self.engine.purge_matching_policy(), 1)
         self.assertEqual(files_containing(self.tmp.name, "canarypurge"), [])
+
+    def test_expired_payload_is_cleared_even_when_v1_flagged_the_event(self) -> None:
+        """
+        I v1 betydde compacted \"destillerad\" och sattes utan att innehållet tömdes. En sådan rad ska
+        tömmas när den passerat sin gräns, och flaggan ska aldrig påstå något annat än läget.
+        """
+        old = utc_now() - timedelta(days=40)
+        clone = self.ingest(
+            timestamp=old,
+            session_id="arbete",
+            kind=EventKind.REPO_CLONE,
+            url="https://github.com/dream-num/univer",
+            content="Klonar https://github.com/dream-num/univer CANARYV1FLAG",
+            tags=["canaryv1tag"],
+            metadata={"note": "canaryv1meta"},
+        )
+        conn = self.engine.store._conn
+        conn.execute("UPDATE events SET compacted = 1 WHERE event_id = ?", (clone.event_id,))  # som efter v1
+        conn.commit()
+
+        self.engine.maintain()
+        row = conn.execute("SELECT content, tags_json, metadata_json, compacted FROM events WHERE event_id = ?", (clone.event_id,)).fetchone()
+        self.assertEqual(tuple(row), ("", "[]", "{}", 1))
+
+    def test_opening_resets_a_flag_that_claims_more_than_is_true(self) -> None:
+        recent = self.ingest()
+        conn = self.engine.store._conn
+        conn.execute("UPDATE events SET compacted = 1 WHERE event_id = ?", (recent.event_id,))
+        conn.execute("PRAGMA user_version = 3")  # databas skapad före rättningen
+        conn.commit()
+        self.engine.close()
+        self.engine = ContextEngine(
+            db_path=str(Path(self.tmp.name) / "ctx.sqlite3"), memory_dir=str(Path(self.tmp.name) / "memory")
+        )
+        row = self.engine.store._conn.execute("SELECT content, compacted FROM events WHERE event_id = ?", (recent.event_id,)).fetchone()
+        self.assertEqual(tuple(row), ("vanlig sida om sqlite", 0))
 
     def test_secure_delete_is_on(self) -> None:
         self.assertEqual(self.engine.store._conn.execute("PRAGMA secure_delete").fetchone()[0], 1)

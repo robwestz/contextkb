@@ -14,11 +14,13 @@ inte när händelser rensas, bara när kortet tas bort eller vid fritextrensning
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import uuid
-from typing import Dict, List, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Tuple
 
 V2_TABLES_SQL = """
     CREATE TABLE IF NOT EXISTS episode_steps (
@@ -79,6 +81,39 @@ _FACT_KINDS = {
 }
 
 
+def _parse_time(value: str):
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _supports(event: Dict[str, Any], node: Dict[str, Any]) -> bool:
+    """
+    Nödvändiga villkor för att en v1-händelse ska ha kunnat bidra till ett kort. Varje händelse som
+    rörde ett kort lade till sin app och sin session på kortet, låg mellan kortets första och
+    senaste iakttagelse och bar kortets entitet. En händelse som bara råkar ha samma text, men hör
+    till ett annat projekt, faller på något av villkoren.
+    """
+    if event["app_name"] not in node["apps"] or event["session_id"] not in node["sessions"]:
+        return False
+    when, first, last = event["time"], node["first"], node["last"]
+    if when is not None and first is not None and last is not None:
+        try:
+            if not first <= when <= last:
+                return False
+        except TypeError:  # blandning av tidsstämplar med och utan tidszon
+            pass
+    prefix, _, rest = node["canonical_key"].partition(":")
+    if prefix == "project":
+        return (event["workspace"] or "").strip().lower() == rest
+    if prefix == "repo":
+        return f"github.com/{rest}" in event["haystack"]
+    if prefix in ("decision", "pitfall", "goal"):
+        return hashlib.sha1((event["content"] or "")[:100].lower().encode("utf-8")).hexdigest()[:8] == rest
+    return True  # begrepp kan komma ur en extraktor; app, session och tid är vad som går att pröva
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
@@ -95,25 +130,36 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> Dict[str, int]:
             if statement.strip():
                 cur.execute(statement)
 
-        # Uppslag för att återfinna källhändelser till v1-text.
-        by_summary: Dict[str, str] = {}
-        by_fact: Dict[Tuple[str, str, str], List[str]] = {}
-        by_question: Dict[str, List[str]] = {}
-        by_url: Dict[str, List[str]] = {}
-        by_tag: Dict[str, List[str]] = {}
+        # Uppslag för att återfinna källhändelser till v1-text. Träffar på text räcker aldrig ensamma:
+        # varje kandidat prövas mot kortet med _supports(), och en osäker träff ger källan legacy.
+        by_summary: Dict[str, List[Dict[str, Any]]] = {}
+        by_fact: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        by_question: Dict[str, List[Dict[str, Any]]] = {}
+        by_url: Dict[str, List[Dict[str, Any]]] = {}
+        by_tag: Dict[str, List[Dict[str, Any]]] = {}
         for row in cur.execute(
-            "SELECT event_id, kind, app_name, content, url, tags_json FROM events ORDER BY timestamp ASC"
+            "SELECT event_id, timestamp, session_id, kind, app_name, window_title, url, workspace, content, tags_json "
+            "FROM events ORDER BY timestamp ASC, event_id ASC"
         ).fetchall():
-            if row["url"]:
-                by_url.setdefault(row["url"], []).append(row["event_id"])
-            for tag in json.loads(row["tags_json"] or "[]"):
-                by_tag.setdefault(tag, []).append(row["event_id"])
             content = row["content"] or ""
-            by_summary.setdefault(content[:240], row["event_id"])
+            event = {
+                "event_id": row["event_id"],
+                "time": _parse_time(row["timestamp"]),
+                "session_id": row["session_id"],
+                "app_name": row["app_name"],
+                "workspace": row["workspace"],
+                "content": content,
+                "haystack": " ".join(filter(None, [row["window_title"], row["url"], content])).lower(),
+            }
+            if row["url"]:
+                by_url.setdefault(row["url"], []).append(event)
+            for tag in json.loads(row["tags_json"] or "[]"):
+                by_tag.setdefault(tag, []).append(event)
+            by_summary.setdefault(content[:240], []).append(event)
             stripped = content.strip()[:220]
-            by_fact.setdefault((row["kind"], row["app_name"], stripped), []).append(row["event_id"])
+            by_fact.setdefault((row["kind"], row["app_name"], stripped), []).append(event)
             if row["kind"] == "agent_ask":
-                by_question.setdefault(stripped, []).append(row["event_id"])
+                by_question.setdefault(stripped, []).append(event)
 
         # -- Episoder: steps_json -> episode_steps + step_events --
         for ep in cur.execute("SELECT episode_id, steps_json FROM episodes").fetchall():
@@ -173,22 +219,40 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> Dict[str, int]:
             counts["claims"] += 1
 
         node_rows = cur.execute(
-            "SELECT node_id, title, node_type, summary, facts_json, open_questions_json, related_urls_json, tags_json, "
-            "verification_status, first_seen FROM knowledge_nodes"
+            "SELECT node_id, canonical_key, title, node_type, summary, facts_json, open_questions_json, related_urls_json, "
+            "tags_json, sources_seen_json, sessions_seen_json, verification_status, first_seen, last_seen FROM knowledge_nodes"
         ).fetchall()
         for node in node_rows:
             position = 0
             status, created = node["verification_status"], node["first_seen"]
+            card = {
+                "canonical_key": node["canonical_key"],
+                "apps": set(json.loads(node["sources_seen_json"] or "[]")),
+                "sessions": set(json.loads(node["sessions_seen_json"] or "[]")),
+                "first": _parse_time(node["first_seen"]),
+                "last": _parse_time(node["last_seen"]),
+            }
+
+            def scoped(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                return [event for event in candidates if _supports(event, card)]
+
+            def source_ids(candidates: List[Dict[str, Any]]) -> List[str]:
+                return [event["event_id"] for event in scoped(candidates)][-10:]
+
             summary = node["summary"] or ""
             if summary:
-                source = by_summary.get(summary)
-                add_claim(node["node_id"], position, "seen", summary, status, created, [source] if source else [])
+                # Sammanfattningen kom från händelsen som skapade kortet, alltså den med kortets första tidpunkt.
+                # Pekar inte exakt en händelse ut sig lämnas källan okänd hellre än gissad.
+                candidates = scoped(by_summary.get(summary, []))
+                creators = [e for e in candidates if e["time"] is not None and e["time"] == card["first"]]
+                chosen = creators if len(creators) == 1 else (candidates if len(candidates) == 1 else [])
+                add_claim(node["node_id"], position, "seen", summary, status, created, [e["event_id"] for e in chosen])
                 position += 1
             for fact in json.loads(node["facts_json"] or "[]"):
                 match = _FACT_RE.match(fact)
                 if match and match.group(1) in _FACT_KINDS:
                     kind, text = _FACT_KINDS[match.group(1)], match.group(3).strip()
-                    sources = by_fact.get((match.group(1), match.group(2), text), [])
+                    sources = source_ids(by_fact.get((match.group(1), match.group(2), text), []))
                 else:
                     kind, text, sources = "state", fact.strip(), []
                 if text:
@@ -197,16 +261,16 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> Dict[str, int]:
             for question in json.loads(node["open_questions_json"] or "[]"):
                 text = question.strip()
                 if text:
-                    add_claim(node["node_id"], position, "question", text, status, created, list(by_question.get(text, [])))
+                    add_claim(node["node_id"], position, "question", text, status, created, source_ids(by_question.get(text, [])))
                     position += 1
             canonical_url = f"https://github.com/{node['title']}" if node["node_type"] == "repository" else None
             for url in json.loads(node["related_urls_json"] or "[]"):
                 if url and url != canonical_url:  # ett repos egen adress följer av namnet och lagras inte
-                    add_claim(node["node_id"], position, "url", url, status, created, by_url.get(url, [])[-10:])
+                    add_claim(node["node_id"], position, "url", url, status, created, source_ids(by_url.get(url, [])))
                     position += 1
             for tag in json.loads(node["tags_json"] or "[]"):
                 if tag and tag.strip():
-                    add_claim(node["node_id"], position, "tag", tag.strip(), status, created, by_tag.get(tag, [])[-10:])
+                    add_claim(node["node_id"], position, "tag", tag.strip(), status, created, source_ids(by_tag.get(tag, [])))
                     position += 1
         cur.execute(
             """

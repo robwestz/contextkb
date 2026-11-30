@@ -201,9 +201,13 @@ class SQLiteContextKnowledgeStore:
     );
     """ + V2_TABLES_SQL
 
+    # v4: flaggan events.compacted betyder "innehållet tömt" och ingenting annat.
     # v3: FTS-raderna har ett radnummer härlett ur kortets eller episodens id, så att en rad kan
     # bytas utan att hela indexet genomsöks.
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
+
+    # En händelse bär innehåll så länge något av de här fälten är ifyllt.
+    _HAS_PAYLOAD = "(COALESCE(content, '') != '' OR COALESCE(tags_json, '[]') != '[]' OR COALESCE(metadata_json, '{}') != '{}')"
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
@@ -256,6 +260,11 @@ class SQLiteContextKnowledgeStore:
         self._conn.executescript(self.SCHEMA_SQL)
         if version == 2:
             self._rebuild_fts()
+            version = 3
+        if version == 3:
+            # v4: i v1 betydde compacted "destillerad". Nu betyder flaggan "innehållet tömt", så en rad som
+            # fortfarande bär innehåll får den nollställd.
+            self._conn.execute("UPDATE events SET compacted = 0 WHERE compacted = 1 AND " + self._HAS_PAYLOAD)
         self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
         self._conn.commit()
 
@@ -1075,71 +1084,114 @@ class SQLiteContextKnowledgeStore:
         report["events"] += conn.execute(f"DELETE FROM events WHERE event_id IN {in_purge}").rowcount
         return report
 
+    # Kolumner med fångad text, per tabell. Fritextrensningen söker i samtliga.
+    # Varje textkolumn i schemat ska stå här eller i PURGE_TEXT_EXEMPT; testet
+    # test_every_text_column_is_covered_or_exempt faller annars. En ny kolumn kan därför aldrig
+    # hamna utanför rensningen av misstag.
+    PURGE_TEXT_COLUMNS: Dict[str, Tuple[str, ...]] = {
+        "events": (
+            "content", "window_title", "url", "workspace", "profile_name", "tags_json", "metadata_json",
+            "app_name", "actor", "session_id",
+        ),
+        "episode_steps": ("detail", "heading", "url", "entities_json", "app_name"),
+        "episodes": ("title", "entities_json", "apps_json", "compact_summary", "session_id"),
+        "claims": ("text",),
+        "knowledge_nodes": ("title", "canonical_key", "sources_seen_json", "sessions_seen_json"),
+        "communication_debt": (
+            "workspace", "source_actor", "target_actor", "artifact_ref", "implicit_assumptions_json",
+            "unanchored_references_json", "missing_dod_json", "risk_reasons_json", "required_fixes_json",
+        ),
+    }
+    # Kolumner utan fångad text: id:n, tidsstämplar, fasta vokabulärer och tal. Policyn undantas
+    # med avsikt: den innehåller dina egna regler, och en regel som nämner texten ska stå kvar.
+    PURGE_TEXT_EXEMPT: Dict[str, Tuple[str, ...]] = {
+        "events": ("event_id", "timestamp", "source_type", "kind", "language"),
+        "episode_steps": ("step_id", "episode_id", "timestamp"),
+        "episodes": ("episode_id", "started_at", "updated_at"),
+        "claims": ("claim_id", "node_id", "kind", "status", "created_at"),
+        "knowledge_nodes": (
+            "node_id", "node_type", "verification_status", "first_seen", "last_seen", "usefulness_json", "tier",
+        ),
+        "communication_debt": ("debt_id", "created_at", "verdict", "source_event_id"),
+        "knowledge_edges": ("edge_id", "source_node_id", "target_node_id", "relation", "updated_at"),
+        "claim_sources": ("claim_id", "event_id"),
+        "edge_sources": ("edge_id", "event_id"),
+        "step_events": ("step_id", "event_id"),
+        "capture_policy_state": ("policy_key", "policy_json", "updated_at"),
+    }
+
+    def _rows_containing(self, table: str, key: str, patterns: Sequence[str]) -> List[str]:
+        """Nyckeln för varje rad i ``table`` där någon textkolumn matchar något av mönstren."""
+        columns = self.PURGE_TEXT_COLUMNS[table]
+        clause = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns for _ in patterns)
+        params = [pattern for _ in columns for pattern in patterns]
+        return [r[0] for r in self._conn.execute(f"SELECT {key} FROM {table} WHERE {clause}", params).fetchall() if r[0]]
+
+    def _select_in(self, sql: str, ids: Sequence[str]) -> List[str]:
+        """Kör ``sql`` (med ``{ph}`` för id-listan) i omgångar och samla första kolumnen."""
+        out: List[str] = []
+        for chunk in self._chunks(list(ids)):
+            ph = ",".join("?" for _ in chunk)
+            out += [r[0] for r in self._conn.execute(sql.format(ph=ph), chunk).fetchall() if r[0]]
+        return out
+
     @_transactional
     def purge_text(self, needle: str) -> Dict[str, int]:
         """
         Radera allt som innehåller ``needle`` (minst tre tecken; a–z jämförs utan skiftläge), i varje
-        lager. Händelser som bär texten rensas i kaskad; äldre material utan källhändelse tas bort direkt.
+        lager och varje textkolumn (``PURGE_TEXT_COLUMNS``). Händelser som bär texten rensas i kaskad.
+        Det som inte hänger på en lagrad händelse tas bort direkt: äldre material utan källa, och
+        skulder som skapats genom granskning av en fil.
+
+        Texten söks också så som den står inuti en JSON-kolumn (t.ex. en Windows-sökväg, där varje
+        bakstreck är dubblerat).
         """
         text = needle.strip()
         if len(text) < 3:
             raise ValueError("Fritextrensning kräver minst tre tecken.")
         conn = self._conn
-        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
-        def where(*cols: str) -> str:
-            return " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols)
+        def like(value: str) -> str:
+            return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
-        def ids(sql: str, n: int) -> List[str]:
-            return [r[0] for r in conn.execute(sql, [like] * n).fetchall() if r[0]]
+        patterns = [like(text)]
+        as_json = json.dumps(text, ensure_ascii=False)[1:-1]
+        if as_json != text:
+            patterns.append(like(as_json))
 
-        step_join = "FROM step_events se JOIN episode_steps s ON s.step_id = se.step_id"
-        claim_where = where("c.text")
-        node_where = where("n.title", "n.canonical_key")
-        event_ids = set(
-            ids(
-                "SELECT event_id FROM events WHERE "
-                + where("content", "window_title", "url", "workspace", "profile_name", "tags_json", "metadata_json"),
-                7,
-            )
+        def steps_to_remove() -> List[str]:
+            # Bara stegen som själva bär texten. Episodens titel, entiteter och sammanfattning härleds ur
+            # stegen och räknas om när de tas bort; en träff där får aldrig dra med sig resten av episoden.
+            return self._rows_containing("episode_steps", "step_id", patterns)
+
+        # 1. Samla händelserna som bär texten, direkt eller genom det som härletts ur dem.
+        event_ids = set(self._rows_containing("events", "event_id", patterns))
+        event_ids |= set(self._select_in("SELECT event_id FROM step_events WHERE step_id IN ({ph})", steps_to_remove()))
+        claim_ids = self._rows_containing("claims", "claim_id", patterns)
+        claim_ids += self._select_in(
+            "SELECT claim_id FROM claims WHERE node_id IN ({ph})",
+            self._rows_containing("knowledge_nodes", "node_id", patterns),
         )
-        event_ids |= set(ids(f"SELECT se.event_id {step_join} WHERE " + where("s.detail", "s.heading", "s.url", "s.entities_json"), 4))
-        event_ids |= set(
-            ids(
-                f"SELECT se.event_id {step_join} JOIN episodes ep ON ep.episode_id = s.episode_id WHERE "
-                + where("ep.title", "ep.entities_json"),
-                2,
-            )
-        )
-        event_ids |= set(ids(f"SELECT cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id WHERE {claim_where}", 1))
-        event_ids |= set(
-            ids(
-                "SELECT cs.event_id FROM claim_sources cs JOIN claims c ON c.claim_id = cs.claim_id "
-                f"JOIN knowledge_nodes n ON n.node_id = c.node_id WHERE {node_where}",
-                2,
-            )
-        )
+        event_ids |= set(self._select_in("SELECT event_id FROM claim_sources WHERE claim_id IN ({ph})", claim_ids))
         report = self.purge_events(sorted(i for i in event_ids if not i.startswith("legacy:")))
 
-        # Det som inte hängde på en lagrad händelse (äldre material) tas bort direkt.
-        leftover_nodes = ids(f"SELECT n.node_id FROM knowledge_nodes n WHERE {node_where}", 2)
-        for node_id in leftover_nodes:
+        # 2. Det som fortfarande matchar hängde inte på någon lagrad händelse och tas bort direkt.
+        for node_id in self._rows_containing("knowledge_nodes", "node_id", patterns):
             self._delete_node_rows(node_id, report)
-        leftover_claims = conn.execute(f"SELECT c.claim_id, c.node_id FROM claims c WHERE {claim_where}", [like]).fetchall()
-        for chunk in self._chunks([r["claim_id"] for r in leftover_claims]):
+        leftover_claims = self._rows_containing("claims", "claim_id", patterns)
+        touched_nodes = self._select_in("SELECT node_id FROM claims WHERE claim_id IN ({ph})", leftover_claims)
+        for chunk in self._chunks(leftover_claims):
             ph = ",".join("?" for _ in chunk)
             conn.execute(f"DELETE FROM claim_sources WHERE claim_id IN ({ph})", chunk)
             report["claims"] += conn.execute(f"DELETE FROM claims WHERE claim_id IN ({ph})", chunk).rowcount
-        self._refresh_nodes({r["node_id"]: (0, 0) for r in leftover_claims}, report)
-        leftover_steps = ids(
-            "SELECT s.step_id FROM episode_steps s JOIN episodes ep ON ep.episode_id = s.episode_id WHERE "
-            + where("s.detail", "s.heading", "s.url", "s.entities_json", "ep.title", "ep.entities_json"),
-            6,
-        )
-        self._refresh_episodes(self._delete_steps(leftover_steps, report), report)
-        report["debts"] += conn.execute(
-            "DELETE FROM communication_debt WHERE " + where("artifact_ref", "workspace"), [like] * 2
-        ).rowcount
+        self._refresh_nodes({node_id: (0, 0) for node_id in touched_nodes}, report)
+        self._refresh_episodes(self._delete_steps(steps_to_remove(), report), report)
+        for episode_id in self._rows_containing("episodes", "episode_id", patterns):
+            self._delete_episode_rows(episode_id)
+            report["episodes"] += 1
+        for chunk in self._chunks(self._rows_containing("communication_debt", "debt_id", patterns)):
+            ph = ",".join("?" for _ in chunk)
+            report["debts"] += conn.execute(f"DELETE FROM communication_debt WHERE debt_id IN ({ph})", chunk).rowcount
         return report
 
     @_transactional
@@ -1205,7 +1257,7 @@ class SQLiteContextKnowledgeStore:
         ).rowcount
         report["events_emptied"] = conn.execute(
             "UPDATE events SET content = '', tags_json = '[]', metadata_json = '{}', compacted = 1 "
-            "WHERE timestamp < ? AND compacted = 0",
+            "WHERE timestamp < ? AND (" + self._HAS_PAYLOAD + " OR compacted = 0)",
             (event_cutoff,),
         ).rowcount
         report["debts"] = conn.execute(

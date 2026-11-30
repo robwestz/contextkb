@@ -154,13 +154,17 @@ Fram till fas 4 räknas händelsernas 14 dagar från händelsens tidpunkt, och b
 
 Rensning finns i tre former. `policy purge` tar bort allt som den aktiva policyn blockerar. `policy purge --text` tar bort allt som innehåller en text på minst tre tecken, även äldre material utan källa. `kb delete` tar bort ett kort med påståenden och kanter, medan händelser och episoder ligger kvar till sin gräns. Varje rensning sker i en transaktion och följs av omräknade poäng, omskrivna minnesfiler, städade FTS-index och trunkerad WAL.
 
+Fritextrensningen söker i varje kolumn som kan bära fångad text. Kolumnerna står i `PURGE_TEXT_COLUMNS` i `store.py`, och ett test kräver att varje textkolumn i schemat antingen står där eller är uttryckligen undantagen. En ny tabell eller kolumn kan därför aldrig hamna utanför av misstag. Texten söks också så som den står inuti JSON-kolumner, och en träff i en episods härledda fält drar aldrig med sig resten av episoden. Policyn undantas, eftersom en regel som nämner texten ska stå kvar.
+
+Flaggan `events.compacted` betyder att innehållet är tömt, och ingenting annat. Livslängden prövar händelsens faktiska innehåll, så en rad som v1 flaggade utan att tömma den töms ändå när gränsen passerats (schema v4).
+
 Tak som håller raderna per kort och kant begränsade: ett påstående behåller sina 10 senaste källhändelser och en kant sina 50 senaste. En kants vikt är summan av de källor den behåller och har därmed ett tak. Slagen `seen`, `state` och `url` behåller högst 20 påståenden per kort, det första och de senaste.
 
 Centraliteten (PageRank) räknas i underhållet. Intaget använder kortets senast kända värde, och ett nytt kort har 0 tills nästa underhåll. `ctxkb watch` kör underhållet vid start och därefter varje timme (`CTXKB_MAINTENANCE_INTERVAL_MINUTES`); utan tjänsten körs det med `ctxkb kb maintain`.
 
 En tabell läggs till av migreringen i den fas där dess källa byggs. Version 3 (fas 1e) ger FTS-raderna ett radnummer härlett ur kortets eller episodens id. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
 
-Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
+Vid migreringen får ett påstående en händelse som källa bara om händelsen kan ha bidragit till just det kortet: rätt app, session, tidsintervall och entitet. Samma text i ett annat projekt räcker aldrig, och en tvetydig träff lämnas okänd hellre än gissad. Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
 
 ## 6. Kunskapskortet
 
