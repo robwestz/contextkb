@@ -9,12 +9,13 @@ i databas, pipeline, policy-motor, kommunikationsskuldsrevisor, HTTP-API och CLI
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
 
 def utc_now() -> datetime:
@@ -89,6 +90,63 @@ class VerificationStatus(str, Enum):
     SUPERSEDED = "superseded"
 
 
+# Sessionsnamn som betyder "motorn bestämmer". Insamlare anger ingen egen session; de äldre fasta
+# namnen står med så att befintliga insamlare och tillägg fungerar oförändrade.
+AUTO_SESSION_IDS = frozenset({"", "auto", "default_session", "desktop_session", "browser_live"})
+# Ett sessions-id som motorn skapat: ses_ + 12 hextecken. Det är ingen fångad text.
+GENERATED_SESSION_RE = re.compile(r"^ses_[0-9a-f]{12}$")
+
+
+class ClaimKind(str, Enum):
+    """
+    Påståendeslag (docs/FORSLAG.md avsnitt 6).
+
+    Här finns de slag som intaget skapar deterministiskt. Slagen som förgyllningen skapar
+    läggs till i fas 4, tillsammans med sin källa.
+    """
+
+    SEEN = "seen"            # rå iakttagelse: ämnet förekom i en händelse
+    QUESTION = "question"    # fråga ställd om ämnet (agent_ask)
+    STATUS = "status"        # handling som ändrar ämnets läge (repo_clone)
+    DECISION = "decision"    # beslut (decision)
+    OUTCOME = "outcome"      # observerbart utfall som ska nås (domain_goal)
+    SYMPTOM = "symptom"      # fel som setts (error_seen)
+    STATE = "state"          # arbetsläge i ett projekt (code_context)
+    URL = "url"              # adress som händelsen knyter till ämnet
+    TAG = "tag"              # tagg som händelsen bar
+
+
+# Starkare status vinner när samma påstående får en ny källa.
+_STATUS_RANK = {
+    VerificationStatus.SUPERSEDED: 0,
+    VerificationStatus.ASSUMED: 1,
+    VerificationStatus.AGENT_CLAIMED: 2,
+    VerificationStatus.OBSERVED: 3,
+    VerificationStatus.USER_CONFIRMED: 4,
+}
+
+# Högst antal påståenden per kort för slag som annars växer med varje händelse.
+CLAIM_CAPS = {ClaimKind.SEEN: 20, ClaimKind.STATE: 20, ClaimKind.URL: 20}
+# Högst antal källhändelser per påstående; de senaste behålls.
+MAX_SOURCES_PER_CLAIM = 10
+# Slag som bär kortets metadata och därför inte räknas som fakta.
+_NON_FACT_KINDS = (ClaimKind.SEEN, ClaimKind.QUESTION, ClaimKind.URL, ClaimKind.TAG)
+
+
+class Claim(BaseModel):
+    """Ett påstående på ett kort. Varje påstående pekar på händelserna det bygger på."""
+
+    claim_id: str = Field(default_factory=lambda: f"clm_{uuid.uuid4().hex[:12]}")
+    kind: ClaimKind
+    text: str
+    status: VerificationStatus = VerificationStatus.OBSERVED
+    created_at: datetime = Field(default_factory=utc_now)
+    source_event_ids: List[str] = Field(default_factory=list)
+    # False när påståendet lästs utan sina källor (intaget). Då är source_event_ids tom utan att betyda
+    # "inga källor", och nya källor köas på kortet i stället.
+    _sources_known: bool = PrivateAttr(default=True)
+
+
 class RawContextEvent(BaseModel):
     """En enskild händelse i användarens stream-of-consciousness."""
 
@@ -137,14 +195,19 @@ class PolicyDecision(BaseModel):
 
 
 class EpisodeStep(BaseModel):
-    """Kompakt, rubricerad rad i presens-kontexten."""
+    """Kompakt, rubricerad rad i presens-kontexten. Pekar på händelserna steget bygger på."""
 
+    step_id: str = Field(default_factory=lambda: f"st_{uuid.uuid4().hex[:12]}")
     timestamp: datetime
     heading: str
     detail: str
     app_name: str
     url: Optional[str] = None
-    event_id: str
+    event_ids: List[str] = Field(default_factory=list)
+    # Entiteter som stegets händelser bar. None = okänt (steg migrerat från v1).
+    entities: Optional[List[str]] = None
+    # Nyckeln till kortet steget främst handlar om (None om steget saknar entiteter).
+    primary_key: Optional[str] = None
 
 
 class Episode(BaseModel):
@@ -188,19 +251,20 @@ class UsefulnessBreakdown(BaseModel):
 
 
 class KnowledgeNode(BaseModel):
-    """Kanonisk kunskapsenhet som växer i precision och värde över tid."""
+    """
+    Kanonisk kunskapsenhet (kort) som växer i precision och värde över tid.
+
+    Innehållet är en lista påståenden med källhändelser. ``summary``, ``facts`` och
+    ``open_questions`` är vyer över påståendena och lagras aldrig för sig.
+    """
 
     node_id: str
     canonical_key: str
     title: str
     node_type: NodeType
-    summary: str = ""
-    facts: List[str] = Field(default_factory=list)
-    open_questions: List[str] = Field(default_factory=list)
-    related_urls: List[str] = Field(default_factory=list)
+    claims: List[Claim] = Field(default_factory=list)
     sources_seen: List[str] = Field(default_factory=list)
     sessions_seen: List[str] = Field(default_factory=list)
-    tags: List[str] = Field(default_factory=list)
 
     verification_status: VerificationStatus = VerificationStatus.OBSERVED
     occurrence_count: int = Field(default=1, ge=1)
@@ -213,6 +277,95 @@ class KnowledgeNode(BaseModel):
     last_seen: datetime = Field(default_factory=utc_now)
     usefulness: UsefulnessBreakdown = Field(default_factory=UsefulnessBreakdown)
     is_evergreen: bool = False
+    # (claim_id, event_id) som ska läggas till påståenden vars källor inte är inlästa.
+    _pending_sources: List[Tuple[str, str]] = PrivateAttr(default_factory=list)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def summary(self) -> str:
+        """Första iakttagelsen av ämnet; saknas en sådan, kortets första påstående."""
+        for claim in self.claims:
+            if claim.kind == ClaimKind.SEEN:
+                return claim.text
+        for claim in self.claims:
+            if claim.kind not in (ClaimKind.URL, ClaimKind.TAG):
+                return claim.text
+        return ""
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def facts(self) -> List[str]:
+        return [
+            f"[{c.kind.value}] {c.text}"
+            for c in self.claims
+            if c.kind not in _NON_FACT_KINDS
+        ]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def open_questions(self) -> List[str]:
+        return [c.text for c in self.claims if c.kind == ClaimKind.QUESTION]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def related_urls(self) -> List[str]:
+        """Ett repos kanoniska adress följer av dess namn; övriga adresser är påståenden med källa."""
+        urls: List[str] = []
+        if self.node_type == NodeType.REPOSITORY:
+            # "ägare/repo" ligger på GitHub; ett namn som börjar med en värd ("gitlab.com/ägare/repo") bär sin egen.
+            host_first = "." in self.title.split("/", 1)[0]
+            urls.append(f"https://{self.title}" if host_first else f"https://github.com/{self.title}")
+        for claim in self.claims:
+            if claim.kind == ClaimKind.URL and claim.text not in urls:
+                urls.append(claim.text)
+        return urls
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def tags(self) -> List[str]:
+        return [c.text for c in self.claims if c.kind == ClaimKind.TAG]
+
+    def add_claim(
+        self,
+        kind: ClaimKind,
+        text: str,
+        status: VerificationStatus,
+        event_id: str,
+        created_at: Optional[datetime] = None,
+    ) -> Claim:
+        """
+        Lägg ett påstående på kortet. Samma slag och text ger en ny källa på det befintliga
+        påståendet i stället för en dubblett, och den starkaste statusen vinner.
+        """
+        text = text.strip()
+        for claim in self.claims:
+            if claim.kind == kind and claim.text == text:
+                if not claim._sources_known:
+                    self._pending_sources.append((claim.claim_id, event_id))
+                elif event_id not in claim.source_event_ids:
+                    claim.source_event_ids.append(event_id)
+                    del claim.source_event_ids[:-MAX_SOURCES_PER_CLAIM]
+                if _STATUS_RANK[status] > _STATUS_RANK[claim.status]:
+                    claim.status = status
+                return claim
+
+        claim = Claim(
+            kind=kind,
+            text=text,
+            status=status,
+            created_at=created_at or utc_now(),
+            source_event_ids=[event_id],
+        )
+        self.claims.append(claim)
+
+        cap = CLAIM_CAPS.get(kind)
+        if cap:
+            same = [c for c in self.claims if c.kind == kind]
+            if len(same) > cap:
+                # Behåll den första (kortets ursprungliga iakttagelse) och de senaste.
+                dropped = {c.claim_id for c in same[1 : len(same) - cap + 1]}
+                self.claims = [c for c in self.claims if c.claim_id not in dropped]
+        return claim
 
 
 class KnowledgeEdge(BaseModel):
@@ -247,6 +400,8 @@ class CommunicationDebtRecord(BaseModel):
     risk_reasons: List[str] = Field(default_factory=list)
     required_fixes: List[str] = Field(default_factory=list)
     resolved: bool = False
+    # Händelsen skulden härleddes ur, om den kom via intaget. Rensas händelsen följer skulden med.
+    source_event_id: Optional[str] = None
 
 
 class HandoffContract(BaseModel):

@@ -13,6 +13,11 @@ Stegordning:
 
 Grinden står först så att ingen omaskerad eller ogodkänd händelse når ett steg som läser eller
 skriver lagret. Ett steg med ``abort_on_error = True`` stoppar hela intaget om det kastar.
+
+Motorn kör hela pipelinen i en transaktion per händelse, och varje steg i ett eget delsteg
+(savepoint): ett steg som kastar lämnar inga halva skrivningar efter sig. Filer skrivs först när
+transaktionen är genomförd, via ``ctx.post_commit``. PageRank beräknas i underhållet; intaget
+använder kortets senast kända centralitet.
 """
 
 from __future__ import annotations
@@ -23,12 +28,15 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .comm_debt import CommunicationDebtAuditor
 from .config import ContextEngineConfig
 from .memory_files import MemoryFileManager
 from .models import (
+    ClaimKind,
     CommunicationDebtRecord,
     Episode,
     EpisodeStep,
@@ -44,7 +52,7 @@ from .models import (
 )
 from .policy import CapturePolicy
 from .store import SQLiteContextKnowledgeStore
-from .usefulness import GraphCentralityCalculator, UsefulnessScorer
+from .usefulness import UsefulnessScorer
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +80,10 @@ class IngestPipelineContext:
     detected_debt: Optional[CommunicationDebtRecord] = None
     errors: List[str] = field(default_factory=list)
     timings: Dict[str, float] = field(default_factory=dict)
+    # Filskrivningar som ska ske först när händelsens transaktion är genomförd.
+    post_commit: List[Callable[[], None]] = field(default_factory=list)
+    duplicate_event: bool = False
+    previous_primary_key: Optional[str] = None
 
 
 @dataclass
@@ -110,6 +122,27 @@ class IngestPipelineResult:
         }
 
 
+# Vilket kort ett steg främst handlar om: det mest specifika först, sammanhanget (projekt, begrepp) sist.
+_PRIMARY_ORDER = (
+    NodeType.REPOSITORY,
+    NodeType.URL_RESOURCE,
+    NodeType.TOOL,
+    NodeType.DECISION,
+    NodeType.PITFALL,
+    NodeType.DOMAIN_GOAL,
+    NodeType.PROJECT,
+    NodeType.CONCEPT,
+    NodeType.PERSON_OR_AGENT,
+)
+
+
+def primary_entity_key(entities: List[Tuple[str, str, NodeType]]) -> Optional[str]:
+    """Nyckeln till den entitet en händelse främst handlar om (deterministiskt), eller None."""
+    if not entities:
+        return None
+    return min(entities, key=lambda e: (_PRIMARY_ORDER.index(e[2]) if e[2] in _PRIMARY_ORDER else len(_PRIMARY_ORDER), e[0]))[0]
+
+
 class IngestStep(ABC):
     # True = ett undantag i steget avvisar händelsen och stoppar pipelinen (fail-closed).
     abort_on_error: bool = False
@@ -132,6 +165,11 @@ class DeduplicateStep(IngestStep):
     """Stoppar identiska fönsterbyten/flikstudsar inom ``dedup_window_seconds``."""
 
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
+        # Idempotens: en händelse som redan är lagrad (samma event_id) tas aldrig emot en gång till.
+        if ctx.store.has_event(ctx.event.event_id):
+            ctx.accepted = False
+            ctx.duplicate_event = True
+            return ctx
         prev = ctx.store.get_latest_event(ctx.event.session_id)
         if prev is None:
             return ctx
@@ -181,15 +219,22 @@ class PersistEventStep(IngestStep):
         if not ctx.accepted:
             return ctx
         ctx.store.save_event(ctx.event)
-        ctx.memory_files.append_event_to_shard(ctx.event)
+        event = ctx.event
+        ctx.post_commit.append(lambda: ctx.memory_files.append_event_to_shard(event))
         return ctx
 
 
 class EntityAndSignalExtractionStep(IngestStep):
     """Extraherar kanoniska entiteter och stöder valfri SIE-X-extractor."""
 
-    GITHUB_REPO_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
-    SKIP_GH_ROOTS = frozenset({"trending", "topics", "search", "explore", "settings", "login", "notifications"})
+    # Fångar både https://github.com/ägare/repo och git@github.com:ägare/repo(.git).
+    GITHUB_REPO_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
+    # Första ledet i adresser som inte är repon.
+    SKIP_GH_ROOTS = frozenset({
+        "trending", "topics", "search", "explore", "settings", "login", "notifications", "orgs", "features",
+        "marketplace", "sponsors", "apps", "about", "pricing", "collections", "users", "enterprise", "new",
+        "codespaces", "pulls", "issues", "account", "organizations", "join", "site", "security",
+    })
 
     def __init__(self, siex_extractor: Optional[Any] = None) -> None:
         super().__init__(name="EntityAndSignalExtractionStep")
@@ -205,6 +250,8 @@ class EntityAndSignalExtractionStep(IngestStep):
 
         for m in self.GITHUB_REPO_RE.finditer(combined):
             slug = m.group(1).rstrip("/.,;:!?").lower()
+            if slug.endswith(".git"):
+                slug = slug[:-4]
             if slug.split("/")[0] not in self.SKIP_GH_ROOTS:
                 entities[f"repo:{slug}"] = (slug, NodeType.REPOSITORY)
 
@@ -221,6 +268,26 @@ class EntityAndSignalExtractionStep(IngestStep):
         elif evt.kind == EventKind.DOMAIN_GOAL:
             h = hashlib.sha1(evt.content[:100].lower().encode("utf-8")).hexdigest()[:8]
             entities[f"goal:{h}"] = (evt.content[:72] or "Domänmål / DoD", NodeType.DOMAIN_GOAL)
+
+        meta = evt.metadata or {}
+        # Ett repo på en annan värd än GitHub (klon i terminalen, git-insamlaren).
+        host_repo = re.match(r"^https?://([^/]+)/(.+)$", str(meta.get("repo_url") or ""))
+        if host_repo and host_repo.group(1).lower() != "github.com":
+            slug = f"{host_repo.group(1)}/{host_repo.group(2)}".rstrip("/").lower()
+            entities[f"repo:{slug}"] = (slug, NodeType.REPOSITORY)
+        # En sida du läst (vistelsetid över gränsen) och som inte är ett repo blir en egen resurs.
+        if meta.get("read") and evt.url and not any(t == NodeType.REPOSITORY for _, t in entities.values()):
+            try:
+                parts = urlsplit(evt.url)
+                locator = (parts.netloc.rsplit("@", 1)[-1] + parts.path).rstrip("/").lower()
+            except ValueError:
+                locator = ""
+            if locator:
+                entities[f"url:{locator}"] = (evt.window_title.strip() or locator, NodeType.URL_RESOURCE)
+        # Ett verktyg du använt upprepade gånger i terminalen.
+        tool = str(meta.get("tool") or "").strip().lower()
+        if tool:
+            entities[f"tool:{tool}"] = (tool, NodeType.TOOL)
 
         for tag in evt.tags:
             tc = tag.strip().lower()
@@ -278,10 +345,16 @@ class EpisodeSegmentationStep(IngestStep):
             detail=detail[:240],
             app_name=evt.app_name,
             url=evt.url,
-            event_id=evt.event_id,
+            event_ids=[evt.event_id],
         )
 
         entity_titles = [title for _, title, _ in ctx.extracted_entities]
+        step.entities = list(entity_titles)
+        step.primary_key = primary_entity_key(ctx.extracted_entities)
+        # Det närmast föregående steget i samma episod som handlade om något.
+        ctx.previous_primary_key = (
+            None if start_new else next((s.primary_key for s in reversed(latest.steps) if s.primary_key), None)
+        )
         if start_new:
             episode = Episode(
                 session_id=evt.session_id,
@@ -311,17 +384,46 @@ class EpisodeSegmentationStep(IngestStep):
         ctx.active_episode = episode
 
         if ctx.memory_files.enabled:
-            recent = ctx.store.get_recent_episodes(
-                minutes=ctx.config.present_window_minutes,
-                session_id=evt.session_id,
-                reference_time=evt.timestamp,
-            )
-            ctx.memory_files.sync_present_context(recent, ctx.config.present_window_minutes)
+
+            def sync_present() -> None:
+                recent = ctx.store.get_recent_episodes(
+                    minutes=ctx.config.present_window_minutes,
+                    session_id=evt.session_id,
+                    reference_time=evt.timestamp,
+                )
+                ctx.memory_files.sync_present_context(recent, ctx.config.present_window_minutes)
+
+            ctx.post_commit.append(sync_present)
         return ctx
 
 
 class KnowledgeDistillationStep(IngestStep):
-    """Förvandlar händelsen till grafkopplade, poängsatta kunskapsnoder."""
+    """
+    Förvandlar händelsen till grafkopplade, poängsatta kunskapsnoder.
+
+    Varje händelse lägger exakt ett påstående på varje berört kort, med händelsen som källa:
+    en fråga, en handling (se ``FACT_KINDS``) eller annars en iakttagelse. Påståendets status
+    följer aktören: agentens händelser ger ``claimed``, dina ger ``observed``.
+    """
+
+    FACT_KINDS: Dict[EventKind, ClaimKind] = {
+        EventKind.REPO_CLONE: ClaimKind.STATUS,
+        EventKind.DECISION: ClaimKind.DECISION,
+        EventKind.DOMAIN_GOAL: ClaimKind.OUTCOME,
+        EventKind.ERROR_SEEN: ClaimKind.SYMPTOM,
+        EventKind.CODE_CONTEXT: ClaimKind.STATE,
+    }
+
+    # Fler entiteter än så i en händelse kopplas i stjärna mot händelsens främsta kort.
+    MAX_PAIRWISE_ENTITIES = 6
+
+    # Händelsetyp -> (kortet handlingen gäller, relation till projektet i samma händelse, vikt).
+    ACTION_RELATIONS: Dict[EventKind, Tuple[NodeType, str, float]] = {
+        EventKind.REPO_CLONE: (NodeType.REPOSITORY, "CLONED_INTO", 1.6),
+        EventKind.DECISION: (NodeType.DECISION, "DECIDED_IN", 1.6),
+        EventKind.DOMAIN_GOAL: (NodeType.DOMAIN_GOAL, "GOAL_OF", 1.6),
+        EventKind.ERROR_SEEN: (NodeType.PITFALL, "SEEN_IN", 1.0),
+    }
 
     async def execute(self, ctx: IngestPipelineContext) -> IngestPipelineContext:
         if not ctx.accepted or not ctx.extracted_entities:
@@ -329,26 +431,26 @@ class KnowledgeDistillationStep(IngestStep):
 
         evt = ctx.event
         touched: List[KnowledgeNode] = []
+        reindex: Dict[str, bool] = {}  # sökindexet skrivs bara om för kort vars indexerade text ändrats
+        by_agent = evt.actor.startswith("agent:")
+        claim_status = VerificationStatus.AGENT_CLAIMED if by_agent else VerificationStatus.OBSERVED
+        text = evt.content.strip()
 
         for canonical_key, title, node_type in ctx.extracted_entities:
-            existing = ctx.store.get_node_by_key(canonical_key)
+            # Intaget lägger bara till: kortet läses utan påståendenas källor.
+            existing = ctx.store.get_node_by_key(canonical_key, with_sources=False)
+            indexed_before = None if existing is None else (existing.summary, tuple(existing.facts), tuple(existing.tags))
             if existing is None:
                 node = KnowledgeNode(
                     node_id=f"node_{hashlib.sha1(canonical_key.encode('utf-8')).hexdigest()[:12]}",
                     canonical_key=canonical_key,
                     title=title,
                     node_type=node_type,
-                    summary=evt.content[:240] if evt.content else f"Observerad i {evt.app_name}",
                     sources_seen=[evt.app_name],
                     sessions_seen=[evt.session_id],
-                    tags=list(evt.tags),
                     first_seen=evt.timestamp,
                     last_seen=evt.timestamp,
-                    verification_status=(
-                        VerificationStatus.AGENT_CLAIMED
-                        if evt.actor.startswith("agent:")
-                        else VerificationStatus.OBSERVED
-                    ),
+                    verification_status=claim_status,
                 )
             else:
                 node = existing
@@ -358,94 +460,117 @@ class KnowledgeDistillationStep(IngestStep):
                     node.sources_seen.append(evt.app_name)
                 if evt.session_id not in node.sessions_seen:
                     node.sessions_seen.append(evt.session_id)
-                for tag in evt.tags:
-                    if tag not in node.tags:
-                        node.tags.append(tag)
 
-            candidate_url = f"https://github.com/{title}" if node_type == NodeType.REPOSITORY else evt.url
-            if candidate_url and candidate_url not in node.related_urls:
-                node.related_urls.append(candidate_url)
-
-            if evt.kind == EventKind.AGENT_ASK and evt.content:
-                q = evt.content.strip()[:220]
-                if q not in node.open_questions:
-                    node.open_questions.append(q)
-            elif evt.kind in (
-                EventKind.REPO_CLONE,
-                EventKind.DECISION,
-                EventKind.CODE_CONTEXT,
-                EventKind.ERROR_SEEN,
-                EventKind.DOMAIN_GOAL,
-            ):
-                fact = f"[{evt.kind.value}@{evt.app_name}] {evt.content.strip()[:220]}"
-                if fact not in node.facts:
-                    node.facts.append(fact)
+            fact_kind = self.FACT_KINDS.get(evt.kind)
+            if evt.kind == EventKind.AGENT_ASK and text:
+                node.add_claim(ClaimKind.QUESTION, text[:220], claim_status, evt.event_id, evt.timestamp)
+            elif fact_kind is not None:
+                node.add_claim(
+                    fact_kind,
+                    text[:220] or f"{evt.kind.value} i {evt.app_name}",
+                    claim_status,
+                    evt.event_id,
+                    evt.timestamp,
+                )
                 if evt.kind in (EventKind.REPO_CLONE, EventKind.DECISION, EventKind.DOMAIN_GOAL):
                     node.decision_mentions += 1
-                    node.verification_status = VerificationStatus.OBSERVED
-
-            ctx.store.upsert_node(node)
-            touched.append(node)
-
-        for i in range(len(touched)):
-            for j in range(i + 1, len(touched)):
-                src_id, tgt_id = sorted([touched[i].node_id, touched[j].node_id])
-                ctx.store.upsert_edge(
-                    KnowledgeEdge(
-                        source_node_id=src_id,
-                        target_node_id=tgt_id,
-                        relation="CO_OCCURRED_IN_EVENT",
-                        weight=1.0,
-                        evidence_event_ids=[evt.event_id],
-                        updated_at=evt.timestamp,
-                    )
+                    # Din egen handling lyfter ett kort som hittills bara vilat på påståenden.
+                    # En agents händelse ändrar aldrig kortets status, och bekräftat förblir bekräftat.
+                    if not by_agent and node.verification_status in (
+                        VerificationStatus.AGENT_CLAIMED,
+                        VerificationStatus.ASSUMED,
+                    ):
+                        node.verification_status = VerificationStatus.OBSERVED
+            else:
+                node.add_claim(
+                    ClaimKind.SEEN,
+                    text[:240] or f"Observerad i {evt.app_name}",
+                    claim_status,
+                    evt.event_id,
+                    evt.timestamp,
                 )
 
-        if ctx.active_episode and len(ctx.active_episode.entities) > 1:
-            rel_label = {
-                EventKind.REPO_CLONE: "SELECTED_FOR_CLONE",
-                EventKind.AGENT_ASK: "QUERIED_IN_EPISODE",
-                EventKind.DECISION: "INFORMED_DECISION",
-                EventKind.DOMAIN_GOAL: "ALIGNED_WITH_GOAL",
-            }.get(evt.kind, "EPISODE_SEQUENCE")
-            weight = 1.6 if evt.kind in (EventKind.REPO_CLONE, EventKind.DECISION) else 0.75
+            # Adress och taggar är också påståenden, så att de försvinner med sin händelse.
+            # Ett repos egen adress följer av dess namn och behöver ingen källa.
+            if evt.url and node_type != NodeType.REPOSITORY:
+                node.add_claim(ClaimKind.URL, evt.url, claim_status, evt.event_id, evt.timestamp)
+            for tag in evt.tags:
+                if tag.strip():
+                    node.add_claim(ClaimKind.TAG, tag.strip(), claim_status, evt.event_id, evt.timestamp)
 
-            for prev_title in ctx.active_episode.entities[-5:]:
-                for prefix in ("repo:", "project:", "concept:", "goal:"):
-                    prev_node = ctx.store.get_node_by_key(f"{prefix}{prev_title.lower()}")
-                    if prev_node:
-                        for cur_node in touched:
-                            if prev_node.node_id != cur_node.node_id:
-                                ctx.store.upsert_edge(
-                                    KnowledgeEdge(
-                                        source_node_id=prev_node.node_id,
-                                        target_node_id=cur_node.node_id,
-                                        relation=rel_label,
-                                        weight=weight,
-                                        evidence_event_ids=[evt.event_id],
-                                        updated_at=evt.timestamp,
-                                    )
-                                )
+            reindex[canonical_key] = indexed_before != (node.summary, tuple(node.facts), tuple(node.tags))
+            touched.append(node)
 
-        all_nodes = ctx.store.get_all_nodes()
-        centrality = GraphCentralityCalculator.compute(
-            [n.node_id for n in all_nodes],
-            ctx.store.get_all_edge_tuples(),
-        )
-        for node in touched:
-            deg = ctx.store.get_node_degree(node.node_id)
-            node.usefulness = ctx.scorer.score(
-                node, degree=deg, centrality=centrality.get(node.node_id, 0.0), now=evt.timestamp
+        # Korten skrivs en gång, sist i steget. Fram till dess slås de upp här.
+        local = {node.canonical_key: node for node in touched}
+
+        def link(source: KnowledgeNode, target_id: str, relation: str, weight: float, source_id: Optional[str] = None) -> None:
+            ctx.store.upsert_edge(
+                KnowledgeEdge(
+                    source_node_id=source_id or source.node_id,
+                    target_node_id=target_id,
+                    relation=relation,
+                    weight=weight,
+                    evidence_event_ids=[evt.event_id],
+                    updated_at=evt.timestamp,
+                )
             )
-            node.is_evergreen = node.usefulness.composite_score >= ctx.config.evergreen_threshold
-            ctx.store.upsert_node(node)
 
-        ctx.store.mark_event_compacted(evt.event_id)
+        # En kant skapas bara för det händelsen själv visar. Tre slag:
+        primary_key = primary_entity_key(ctx.extracted_entities)
+        primary = local.get(primary_key) if primary_key else None
+
+        # 1. Samförekomst: entiteterna stod i samma händelse. Vid många entiteter kopplas var och en
+        #    till händelsens främsta kort i stället för till alla andra.
+        if len(touched) <= self.MAX_PAIRWISE_ENTITIES:
+            pairs = [(touched[i], touched[j]) for i in range(len(touched)) for j in range(i + 1, len(touched))]
+        else:
+            pairs = [(primary, other) for other in touched if primary is not None and other is not primary]
+        for left, right in pairs:
+            src_id, tgt_id = sorted([left.node_id, right.node_id])
+            link(left, tgt_id, "CO_OCCURRED_IN_EVENT", 1.0, source_id=src_id)
+
+        # 2. Handling: händelsen säger vad som gjordes med vad (t.ex. ett repo klonades in i ett projekt).
+        action = self.ACTION_RELATIONS.get(evt.kind)
+        if action is not None:
+            subject_type, relation, weight = action
+            for subject in touched:
+                if subject.node_type != subject_type:
+                    continue
+                for project in touched:
+                    if project.node_type == NodeType.PROJECT and project is not subject:
+                        link(subject, project.node_id, relation, weight)
+
+        # 3. Följd: steget närmast före i samma episod handlade om ett annat kort.
+        previous_key = ctx.previous_primary_key
+        if primary is not None and previous_key and previous_key != primary.canonical_key:
+            ref = None if previous_key in local else ctx.store.get_node_ref(previous_key)
+            previous_id = local[previous_key].node_id if previous_key in local else (ref["node_id"] if ref else None)
+            if previous_id:
+                link(primary, primary.node_id, "FOLLOWED_BY", 0.75, source_id=previous_id)
+
+        # Centraliteten räknas om i underhållet (hela grafen). Här används kortets senast kända värde;
+        # ett nytt kort har 0 tills nästa underhåll.
+        threshold = ctx.config.canonical_threshold
+        newly_canonical = False
+        for node in touched:
+            before = node.usefulness.composite_score
+            deg = ctx.store.get_node_degree(node.node_id, cap=4)  # poängen räknar högst fyra kanter
+            node.usefulness = ctx.scorer.score(
+                node, degree=deg, centrality=node.usefulness.graph_centrality, now=evt.timestamp
+            )
+            newly_canonical = newly_canonical or (before < threshold <= node.usefulness.composite_score)
+            node.is_evergreen = node.usefulness.composite_score >= ctx.config.evergreen_threshold
+            ctx.store.upsert_node(node, reindex=reindex[node.canonical_key])
+
         ctx.touched_nodes = touched
 
-        if ctx.memory_files.enabled:
-            ctx.memory_files.sync_evergreen_kb(
-                ctx.store.get_top_nodes(limit=25, min_usefulness=ctx.config.canonical_threshold)
+        # evergreen_kb.md skrivs om när ett kort just kvalat in dit; i övrigt sköter underhållet filen.
+        if ctx.memory_files.enabled and newly_canonical:
+            ctx.post_commit.append(
+                lambda: ctx.memory_files.sync_evergreen_kb(
+                    ctx.store.get_top_nodes(limit=25, min_usefulness=ctx.config.canonical_threshold)
+                )
             )
         return ctx
 
@@ -461,12 +586,24 @@ class CommunicationDebtDetectorStep(IngestStep):
         if evt.kind != EventKind.AGENT_HANDOFF and not meta.get("target_actor"):
             return ctx
 
+        # En bevakad fil granskas på sitt innehåll, inte på händelsens korta beskrivning.
+        text = evt.content
+        audit_file = meta.get("audit_file")
+        artifact_ref = str(meta.get("artifact_ref", evt.url or evt.window_title or "prompt_handoff"))
+        if audit_file:
+            try:
+                text = Path(str(audit_file)).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return ctx
+            # En ny granskning av samma fil ersätter den förra, även när filen nu är godkänd.
+            ctx.store.resolve_debts_for_artifact(artifact_ref)
+
         record = ctx.auditor.audit_text(
-            evt.content,
+            text,
             workspace=evt.workspace or "global",
             source_actor=evt.actor,
             target_actor=str(meta.get("target_actor", "agent:executor")),
-            artifact_ref=str(meta.get("artifact_ref", evt.url or evt.window_title or "prompt_handoff")),
+            artifact_ref=artifact_ref,
             artifact_lines=int(meta["artifact_lines"]) if "artifact_lines" in meta else None,
             written_by_other_agent=bool(meta.get("written_by_other_agent", True)),
             expected_read_coverage=(
@@ -474,6 +611,7 @@ class CommunicationDebtDetectorStep(IngestStep):
             ),
         )
         if record.verdict != "PASS":
+            record.source_event_id = evt.event_id
             ctx.store.save_comm_debt(record)
             ctx.detected_debt = record
         return ctx
@@ -508,7 +646,8 @@ class ContextPipeline:
                 continue
             t0 = time.perf_counter()
             try:
-                ctx = await step.execute(ctx)
+                with ctx.store.savepoint():
+                    ctx = await step.execute(ctx)
                 executed.append(step.name)
             except Exception as exc:
                 msg = f"{step.name} misslyckades: {type(exc).__name__}: {exc}"
@@ -527,6 +666,8 @@ class ContextPipeline:
         rejection_reason = None
         if ctx.aborted_by:
             rejection_reason = f"step_error:{ctx.aborted_by}"
+        elif ctx.duplicate_event:
+            rejection_reason = "duplicate_event_id"
         elif ctx.deduplicated:
             rejection_reason = "deduplicated"
         elif ctx.policy_decision and not ctx.policy_decision.allowed:

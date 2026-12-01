@@ -16,8 +16,12 @@ Endpoints:
   GET  /policy         -> UI-redo JSON-schema över alla regler och källor
   POST /policy/toggle  -> Slå på/av regel eller datakälla
   POST /policy/rule    -> Lägg till ny CaptureRule (ogiltiga mönster avvisas)
-  POST /policy/purge   -> Rensa retroaktivt redan lagrade blockerade händelser
+  POST /policy/purge   -> Rensa retroaktivt det som blockeras, i alla lager. Med {"text": "..."}: allt som innehåller texten
+  POST /kb/delete      -> Ta bort ett kort med påståenden och kanter
   POST /ingest         -> Ta emot RawContextEvent i realtid
+  POST /dwell          -> Vistelsetid på en sida: {url, seconds} (från tillägget)
+  POST /shell          -> Ett kommando från skalkroken: {command, cwd, exit_code, shell}
+  POST /note           -> Egen anteckning: {kind: decision|pitfall|goal|note, text, workspace, actor, tags}
   POST /assemble       -> Montera tokenbudgeterat ContextPacket för valt läge
   GET  /kb/search?q=.. -> FTS5-sökning i kunskapsbasen
   GET  /kb/top         -> Högst värderade kunskapsnoder
@@ -216,6 +220,28 @@ def create_http_server(
                             },
                         )
 
+                    elif path == "/dwell":
+                        self._send_json(200, engine.record_dwell(str(body.get("url", "")), float(body.get("seconds", 0))))
+
+                    elif path == "/shell":
+                        results = engine.shell_command(
+                            str(body.get("command", "")),
+                            cwd=body.get("cwd"),
+                            exit_code=int(body.get("exit_code", 0) or 0),
+                            shell=str(body.get("shell", "powershell")),
+                        )
+                        self._send_json(200, {"events": [r.to_dict() for r in results]})
+
+                    elif path == "/note":
+                        result = engine.note(
+                            str(body.get("kind", "note")),
+                            str(body.get("text", "")),
+                            workspace=body.get("workspace"),
+                            actor=str(body.get("actor", "user")),
+                            tags=list(body.get("tags", [])),
+                        )
+                        self._send_json(200, result.to_dict())
+
                     elif path == "/policy/toggle":
                         if "rule_id" in body:
                             ok = engine.toggle_capture_rule(str(body["rule_id"]), bool(body["enabled"]))
@@ -232,8 +258,15 @@ def create_http_server(
                         self._send_json(200, {"added": rule.rule_id, "policy": engine.policy.to_ui_schema()})
 
                     elif path == "/policy/purge":
-                        deleted = engine.purge_matching_policy()
-                        self._send_json(200, {"purged_events": deleted})
+                        if body.get("text"):
+                            deleted = engine.purge_text(str(body["text"]))["events"]
+                        else:
+                            deleted = engine.purge_matching_policy()
+                        self._send_json(200, {"purged_events": deleted, "report": engine.last_purge_report})
+
+                    elif path == "/kb/delete":
+                        report = engine.delete_card(str(body["canonical_key"]))
+                        self._send_json(200 if report["nodes"] == 1 else 404, {"deleted": report["nodes"] == 1, "report": report})
 
                     elif path == "/kb/feedback":
                         node = engine.record_feedback(

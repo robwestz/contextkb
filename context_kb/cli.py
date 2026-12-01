@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from .collectors import GitWorkspaceCollector, WindowsActiveWindowCollector
+from .collectors import DocumentCollector, GitWorkspaceCollector, WindowsActiveWindowCollector
 from .config import ContextEngineConfig
 from .engine import ContextEngine
 from .models import ContextSourceType, EventKind, RawContextEvent, RuleAction
@@ -118,7 +118,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_padd.add_argument("--title-pattern", default=None)
     p_padd.add_argument("--incognito-only", action="store_true")
     p_padd.add_argument("--priority", type=int, default=30)
-    pol_sub.add_parser("purge", help="Radera retroaktivt lagrade händelser som numera blockeras")
+    p_ppurge = pol_sub.add_parser(
+        "purge", help="Radera retroaktivt det som numera blockeras, i alla lager (händelser, episoder, kort, kanter, filer)"
+    )
+    p_ppurge.add_argument("--text", default=None, help="Radera i stället allt som innehåller den här texten (minst tre tecken)")
 
     # kb
     p_kb = sub.add_parser("kb", help="Sök, granska, ge feedback och underhåll kunskapsbasen")
@@ -134,12 +137,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_kbfb.add_argument("canonical_key")
     p_kbfb.add_argument("--unhelpful", action="store_true")
     p_kbfb.add_argument("--confirm", action="store_true")
-    kb_sub.add_parser("maintain", help="Kör PageRank, avklingning och loggkompaktering")
+    kb_sub.add_parser("maintain", help="Kör PageRank, avklingning och livslängd per lager")
+    p_kbdel = kb_sub.add_parser("delete", help="Ta bort ett kort med påståenden och kanter (händelser ligger kvar till sin gräns)")
+    p_kbdel.add_argument("canonical_key")
 
     # mode
     p_mode = sub.add_parser("mode", help="Visa registrerade användningssätt")
     m_sub = p_mode.add_subparsers(dest="mode_cmd", required=True)
     m_sub.add_parser("list", help="Lista samtliga användningssätt")
+
+    # note
+    p_note = sub.add_parser("note", help="Anteckna ett beslut, en fallgrop, ett mål eller en fri anteckning")
+    p_note.add_argument("kind", choices=["decision", "pitfall", "goal", "note"])
+    p_note.add_argument("text")
+    p_note.add_argument("--workspace", default=None, help="Projektet anteckningen gäller")
+    p_note.add_argument("--actor", default="user", help="'user' eller 'agent:<namn>'; en agents anteckning lagras som påstående")
+    p_note.add_argument("--tag", action="append", default=[])
 
     # token
     sub.add_parser("token", help="Skriv ut API-nyckeln som tillägget och skript ska skicka till HTTP-bryggan")
@@ -157,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--allow-remote", action="store_true", help="Tillåt bindning utanför loopback (token krävs alltid)")
     p_w.add_argument("--interval", type=float, default=1.0, help="Poll-intervall i sekunder")
     p_w.add_argument("--git-root", default=None, help="Valfri mapp att bevaka efter git-repon")
+    p_w.add_argument("--docs-root", action="append", default=[], help="Mapp att bevaka efter planer och instruktioner (kan anges flera gånger)")
 
     return p
 
@@ -272,11 +286,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps({"added": rule.rule_id}, indent=2))
             elif args.policy_cmd == "purge":
                 try:
-                    purged = engine.purge_matching_policy()
+                    if args.text:
+                        purged = engine.purge_text(args.text)["events"]
+                    else:
+                        purged = engine.purge_matching_policy()
                 except ValueError as exc:
                     print(str(exc), file=sys.stderr)
                     return 1
-                print(json.dumps({"purged_events": purged}, indent=2))
+                print(json.dumps({"purged_events": purged, "report": engine.last_purge_report}, indent=2))
             return 0
 
         if args.command == "kb":
@@ -305,6 +322,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.kb_cmd == "maintain":
                 res = engine.maintain()
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.kb_cmd == "delete":
+                report = engine.delete_card(args.canonical_key)
+                print(json.dumps({"deleted": report["nodes"] == 1, "report": report}, indent=2))
+                return 0 if report["nodes"] == 1 else 1
             return 0
 
         if args.command == "mode":
@@ -314,6 +335,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     print(engine.registry.describe())
             return 0
+
+        if args.command == "note":
+            res = engine.note(args.kind, args.text, workspace=args.workspace, actor=args.actor, tags=args.tag)
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if res.accepted else 2
 
         if args.command == "token":
             print(engine.api_token())
@@ -333,13 +359,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             srv = create_http_server(engine, host=args.host, port=args.port, allow_remote=args.allow_remote)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
-            collectors = [WindowsActiveWindowCollector()]
+            collectors = [WindowsActiveWindowCollector(browser_reported=engine.extension_recent)]
+            if args.docs_root:
+                collectors.append(DocumentCollector(args.docs_root, memory=engine.collector_memory("document_watcher")))
             if args.git_root:
-                collectors.append(GitWorkspaceCollector(args.git_root))
+                collectors.append(GitWorkspaceCollector(args.git_root, memory=engine.collector_memory("git_workspace")))
             print(f"ContextKB watch aktivt: HTTP http://{args.host}:{args.port} + {len(collectors)} lokala insamlare (Ctrl+C avslutar)")
             print("Alla anrop kräver token. Kör 'ctxkb token' och klistra in den i tilläggets inställningar.")
+            # Underhållet (centralitet, poäng, livslängd, minnesfiler) körs vid start och därefter med jämna mellanrum.
+            maintenance_every = max(1, engine.config.maintenance_interval_minutes) * 60
+            next_maintenance = time.monotonic()
             try:
                 while True:
+                    if time.monotonic() >= next_maintenance:
+                        engine.maintain()
+                        next_maintenance = time.monotonic() + maintenance_every
                     for col in collectors:
                         engine.poll_collector(col)
                     time.sleep(args.interval)

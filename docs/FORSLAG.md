@@ -60,9 +60,9 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | Chrome-tillägg | Byggs om | Flikbyten i Chrome, Canary och Edge | `url_visit`, `search_query`, `repo_explore` med appnamn och profil från inställningssidan, exakt inkognitoflagga, vistelsetid | Grinden via HTTP med token | Med den globala inkognitoregeln av blockeras Canary-inkognito av sin egen regel |
 | Fönsterinsamlare | Byggs om | Aktivt fönster och exe-sökväg | `app_switch`; tyst för webbläsare medan tillägget lever | Grinden | En arbetsdag ger ingen aktivitet i två episoder |
 | Git-insamlare | Byggs om | Repomappar; minne i `collector_state` | `repo_clone` första gången, `code_context` per commit och branchbyte | Grinden | Fyra omstarter ändrar ingen poäng |
-| Skalkrok (PowerShell) | Ny | Kommandorad, mapp och exit-kod efter varje kommando | `repo_clone`, `error_seen`, `code_context`; binärnamn till verktygskort | Grinden via HTTP | `git clone git@…` och https-formen ger samma kort |
+| Skalkrok (PowerShell) | Ny | Kommandorad, mapp och exit-kod efter varje kommando | `repo_clone` vid lyckad klon, `error_seen` vid felkod, `code_context` vid lyckad test- eller byggkörning. Övriga kommandon lagras aldrig; de räknas, och ett verktyg får ett kort efter fem användningar | Grinden via HTTP | `git clone git@…` och https-formen ger samma kort |
 | Dokumentbevakare | Ny | Plan-, README- och promptfiler i valda mappar | `agent_handoff` med sökväg, radantal och hash | Grinden, sedan revisorn | Ny planfil har en dom inom en minut |
-| Urklipp | Ny, källtypen finns | Text på högst 500 tecken; källan är av tills du slår på den | `note` med käll- och målapp | Grinden | Urklipp märkt av lösenordshanterare lagras aldrig |
+| Urklipp | Ny, källtypen finns | Text på högst 500 tecken; källan är av tills du slår på den | `note` med appen där texten kopierades | Grinden | Urklipp märkt av lösenordshanterare lagras aldrig |
 | Anteckningar | Ny | `ctxkb note decision/pitfall/goal/note`, UI, agenter via CLI | `decision`, `error_seen`, `domain_goal`, `note` med aktör | Grinden | Agentens beslut lagras som `claimed`, ditt som `observed` |
 | SIE-X-brygga | Finns | Händelsetext, om en extraktor är inkopplad | Begreppskandidater | Kort på nivån EPHEMERAL | Kandidat utan nytt belägg försvinner efter 30 dagar |
 
@@ -71,7 +71,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | Del | Status | Tar emot | Lämnar | Mottagare | Klart när |
 |---|---|---|---|---|---|
 | Grind | Byggs om | Varje händelse | Maskerad, godkänd händelse eller avslag med regel-id | Skrivaren; avslagsräknare till Hälsa | Trasig regel ger avslag; kanarie i valfritt fält når aldrig disk |
-| Skrivare | Ny | Kö från HTTP, insamlare och CLI | En transaktion per händelse; känt `event_id` ignoreras | Lagret | Avbruten process lämnar inga halva händelser |
+| Skrivare | Ny | Händelser från HTTP, insamlare och CLI, en i taget: trådar väntar på motorns lås och andra processer på databasens skrivlås | En transaktion per händelse med ett delsteg per pipelinesteg; känt `event_id` ignoreras; filer skrivs efter commit; policyändringar från en annan process läses in före nästa händelse | Lagret | Avbruten process lämnar inga halva händelser |
 | Lager v2 | Byggs om | Händelser, steg, påståenden, kanter | Varje härledd rad pekar på sina källhändelser | Rensning, status, hämtning | Se avsnitt 5 |
 | Rensning | Byggs om | Ny regel, fritext eller borttaget kort | Kaskad genom alla lager, omskrivna filer, säker radering | Du, med förhandsvisning | Bytesökning på kanariesträng i databas och filer ger 0 träffar |
 | Migreringar | Ny | Schemaversion i `user_version` | Stegvis uppgradering | Lagret | Dagens databas öppnas i v2 utan dataförlust |
@@ -80,7 +80,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 
 | Del | Status | Tar emot | Lämnar | Mottagare | Klart när |
 |---|---|---|---|---|---|
-| Sessioner | Byggs om | Händelseström | Session per aktivitetspass, ny efter 30 min tystnad | Episoder; måttet "dagar sedd" | Insamlarnas fasta sessionsnamn påverkar ingen poäng |
+| Sessioner | Byggs om | Händelseström | Session per aktivitetspass, ny efter 30 min tystnad. Motorn sätter den; ett id den skapat (`ses_` + 12 hextecken) räknas aldrig som fångad text | Episoder; måttet "dagar sedd" | Insamlarnas fasta sessionsnamn påverkar ingen poäng |
 | Episoder | Byggs om | Godkända händelser | Steg där upprepning slagits ihop ("växlar A och B, 14 gånger, 6 min") | Lägen, `present_context.md`, konsolidering | 40 fönsterbyten blir högst 5 steg |
 | Dagslogg | Byggs om | Händelser | Shards på högst 4 000 tokens och `INDEX.md` med tid och episodtitel per fil | Agenter som läser filer; `ctxkb day` | Rätt fil hittas via index utan att fler öppnas |
 | Episodsökning | Ny, indexet finns | `fts_episodes` | Episoder som matchar en fråga | `ctxkb recall`; läget `deep_research_synthesizer` | "Vad gjorde jag med univer?" ger rätt episod |
@@ -100,7 +100,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 |---|---|---|---|---|---|
 | Kort och påståenden | Byggs om | Påståenden från händelser, förgyllning och granskning | Kort per typ med fasta fält (avsnitt 6) | Hämtning, `evergreen_kb.md` | Varje kort kan läsas utan sin episod |
 | Nivåer och poäng | Byggs om | Belägg per kort | EPHEMERAL till EVERGREEN och en förklaring | Hämtning, gallring | Skymtat repo stannar EPHEMERAL; klon, fråga och återbesök ger CANONICAL |
-| Graf | Byggs om | Kanter med källhändelser | Relation som beskriver vad som hände med just det paret; PageRank i underhållet | Poäng, grafblock | Ingen kant påstår något händelsen saknar stöd för |
+| Graf | Byggs om | Kanter med källhändelser | Tre slag av kanter, alla med stöd i en händelse: samförekomst (`CO_OCCURRED_IN_EVENT`), handling mot projektet i samma händelse (`CLONED_INTO`, `DECIDED_IN`, `GOAL_OF`, `SEEN_IN`) och följd från föregående stegs främsta kort (`FOLLOWED_BY`). PageRank i underhållet | Poäng, grafblock | Ingen kant påstår något händelsen saknar stöd för. Reglerna vid intag är klara (fas 1e, `test_edges_only_say_what_the_event_shows`); hämtning över kanter med minst två källor kommer i fas 4 |
 | Underhåll | Byggs om | Klocka i tjänsten; `ctxkb kb maintain` | Konsolidering, poäng, gallring, filsynk | Alla lager | Inget lager har rader äldre än sin gräns |
 
 ### 4.6 Hämtning och användning
@@ -139,7 +139,7 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | `events` | En rad per godkänd, maskerad händelse | – | Innehållet töms 14 dagar efter konsolidering. Fälten som regler matchar på ligger kvar så länge något pekar på händelsen |
 | `episode_steps`, `step_events` | Steg i en episod och vilka händelser steget bygger på | `steps_json` | Steg utan kvarvarande händelser tas bort. Brusepisoder efter 14 dagar, övriga efter 90 |
 | `knowledge_nodes` (kort) | Nyckel, typ, titel, nivå, poäng | – | När sista påståendet försvinner, eller EPHEMERAL utan nytt belägg i 30 dagar |
-| `claims` | Ett påstående: kort, slag, text, status, giltighet | `summary`, `facts_json`, `open_questions_json` | När sista källan försvinner eller du avvisar det |
+| `claims` | Ett påstående: kort, slag, text, status, giltighet. Även kortets adresser och taggar | `summary`, `facts_json`, `open_questions_json`, `related_urls_json`, `tags_json` | När sista källan försvinner eller du avvisar det |
 | `claim_sources` | Påstående till händelse | – | Med händelsen |
 | `knowledge_edges`, `edge_sources` | Relation mellan två kort och dess källhändelser | `evidence_json` | När sista källan försvinner |
 | `packets`, `packet_cards` | Serverat paket och korten det innehöll | – | Efter 90 dagar |
@@ -149,6 +149,22 @@ Status: Finns, Byggs om eller Ny. Var delen byggs står i avsnitt 12.
 | `ingest_rejects` | Antal avslag per regel och dag, utan innehåll | – | Efter 90 dagar |
 
 Schemaversionen ligger i `PRAGMA user_version`. Databasen körs med `secure_delete` påslaget, även i FTS5, och WAL trunkeras efter rensning.
+
+Fram till fas 4 räknas händelsernas 14 dagar från händelsens tidpunkt, och brus avgörs per episod: en episod utan entiteter är brus. Från fas 4 räknas dagarna från konsolideringen och brus avgörs per tråd. Kortens egen livslängd kommer med nivåerna i fas 4.
+
+Rensning finns i tre former. `policy purge` tar bort allt som den aktiva policyn blockerar. `policy purge --text` tar bort allt som innehåller en text på minst tre tecken, även äldre material utan källa. `kb delete` tar bort ett kort med påståenden och kanter, medan händelser och episoder ligger kvar till sin gräns. Varje rensning sker i en transaktion och följs av omräknade poäng, omskrivna minnesfiler, städade FTS-index och trunkerad WAL.
+
+Fritextrensningen söker i varje kolumn som kan bära fångad text. Kolumnerna står i `PURGE_TEXT_COLUMNS` i `store.py`, och ett test kräver att varje textkolumn i schemat antingen står där eller är uttryckligen undantagen. En ny tabell eller kolumn kan därför aldrig hamna utanför av misstag. Texten söks också så som den står inuti JSON-kolumner, och en träff i en episods härledda fält drar aldrig med sig resten av episoden. Policyn undantas, eftersom en regel som nämner texten ska stå kvar.
+
+Flaggan `events.compacted` betyder att innehållet är tömt, och ingenting annat. Livslängden prövar händelsens faktiska innehåll, så en rad som v1 flaggade utan att tömma den töms ändå när gränsen passerats (schema v4).
+
+Tak som håller raderna per kort och kant begränsade: ett påstående behåller sina 10 senaste källhändelser och en kant sina 50 senaste. En kants vikt är summan av de källor den behåller och har därmed ett tak. Slagen `seen`, `state` och `url` behåller högst 20 påståenden per kort, det första och de senaste.
+
+Centraliteten (PageRank) räknas i underhållet. Intaget använder kortets senast kända värde, och ett nytt kort har 0 tills nästa underhåll. `ctxkb watch` kör underhållet vid start och därefter varje timme (`CTXKB_MAINTENANCE_INTERVAL_MINUTES`); utan tjänsten körs det med `ctxkb kb maintain`.
+
+En tabell läggs till av migreringen i den fas där dess källa byggs. Version 3 (fas 1e) ger FTS-raderna ett radnummer härlett ur kortets eller episodens id. Version 2 (fas 1c) inför `episode_steps`, `step_events`, `claims`, `claim_sources` och `edge_sources`, låter steg bära sina entiteter och skulder peka på sin händelse. Övriga tabeller i listan kommer med sin fas.
+
+Vid migreringen får ett påstående en händelse som källa bara om händelsen kan ha bidragit till just det kortet: rätt app, session, tidsintervall och entitet. Samma text i ett annat projekt räcker aldrig, och en tvetydig träff lämnas okänd hellre än gissad. Text i en v1-databas som inte går att spåra till en händelse behålls och får källan `legacy:<id>`. Sådana rader följer aldrig med när händelser rensas. De tas bort med fritextrensning eller när kortet tas bort.
 
 ## 6. Kunskapskortet
 
@@ -162,7 +178,9 @@ Schemaversionen ligger i `PRAGMA user_version`. Databasen körs med `secure_dele
 | Begrepp | Vad betyder det i mitt sammanhang? | `definition`, `used_in` | `deep_research_synthesizer` |
 | Person eller agent | Vilken roll, och hur mycket läser den? | `role`, `read_coverage` | `comm_debt_auditor`, kontrakt |
 
-Formuleringsregler, kontrollerade maskinellt före lagring:
+Intaget skapar sju slag deterministiskt, ett per händelse och kort: `seen` (rå iakttagelse, alla korttyper), `question`, `status`, `decision`, `outcome`, `symptom` och `state`. Därtill bär kortet `url` och `tag` som påståenden med källa. Övriga slag i tabellen kommer från förgyllningen i fas 4. Påståendets status följer aktören: en agents händelse ger `claimed`, din ger `observed`.
+
+Formuleringsregler för förgyllda påståenden, kontrollerade maskinellt före lagring:
 
 1. Ett påstående per rad, högst 240 tecken.
 2. Självbärande: inga hänvisningar utanför kortet. Revisorns lista över implicita fraser används som spärr.
@@ -317,10 +335,12 @@ Varje rad avslutas med gröna tester och en commit. Siffror märkta "förslag" �
 |---|---|---|---|
 | 1a | Grind: avbryter vid fel, maskerar alla fält, validerar regler, UTC | Kanarie i valfritt fält når aldrig disk; trasig regel ger avslag | Klar. `tests/test_gate.py`, 15 tester |
 | 1b | HTTP: token, ursprungskontroll, delat lås; tillägget skickar token och appnamn | Anrop utan token eller från webbsida avvisas | Klar. `tests/test_http_access.py`, 12 tester. Tilläggets inställningssida kräver provkörning i Chrome och Canary |
-| 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Ej påbörjad |
-| 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Ej påbörjad |
-| 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Ej påbörjad |
-| 2 | Fångst: tillägg med vistelsetid, fönster, git, skalkrok, dokument, urklipp, `note`, sessioner, `install`, `doctor` | Varje händelsetyp kommer från sin källa; omstart ändrar ingen poäng | Ej påbörjad |
+| 1c | Lager v2 och migrering från v1 | v1-databas öppnas utan förlust | Klar. `tests/test_store_v2.py`, 10 tester. En databas skapad med v1-koden gav samma kort, antal och kantvikter efter öppning |
+| 1d | Rensning i kaskad, säker radering, livslängd per lager | Bytesökning på kanariesträng ger 0 träffar | Klar. `tests/test_purge.py`, 10 tester. Kortens livslängd (EPHEMERAL, 30 dagar) kommer med nivåerna i fas 4 |
+| 1e | Skrivare, en transaktion per händelse, idempotens; PageRank ut ur intaget | Avbrott lämnar inga halva händelser; intag under 20 ms vid 10 000 kort (förslag) | Pågår. Avbrottsgrinden är passerad (`tests/test_writer.py`, 7 tester): transaktion per händelse, delsteg per pipelinesteg, idempotens, policy mellan processer, PageRank ur intaget. Gjort för tidsmålet: kanter skapas bara för det händelsen visar (ca 5 per händelse i mätverktyget mot tidigare 17), kort läses utan källrader vid intag, sökindexet skrivs bara om när indexerad text ändrats, underhållet skriver bara ändrade poäng. Tidsmålet är inte bekräftat: senaste mätningen på en obelastad dator (före dessa ändringar) gav 22 ms vid 100 kort och 58 ms vid 5 000, och mätningarna efteråt gjordes medan datorn var hårt belastad av annat. Sida vid sida under samma belastning, vid 500 kort: 61 ms processortid per händelse mot 77 ms före ändringarna. Kvar: kör `python tools/bench_ingest.py` på en obelastad dator och jämför mot målet |
+| 2a | Sessioner per arbetspass, egna anteckningar (`note`), git-insamlare med minne mellan starter, GitHub-adresser i alla former | Insamlarnas fasta sessionsnamn påverkar ingenting; omstart ändrar ingen poäng | Klar. `tests/test_capture.py`, 15 tester |
+| 2b | Fönsterinsamlare (Canary på programmets sökväg, tyst om webbläsaren när tillägget just rapporterat), vistelsetid och lästa sidor, skalkrok för PowerShell, dokumentbevakare | Samma aktivitet rapporteras en gång; klon, fel och testkörning i terminalen blir händelser; en ny planfil får en dom | Klar på tjänstens sida: `tests/test_capture_sources.py`, 13 tester, varav ett kör kroken från en riktig PowerShell. Kräver provkörning: tilläggets vistelsetid i Chrome och Canary, och krokens prompt i en interaktiv terminal |
+| 2c | Urklipp (av tills du slår på det), `install`, `doctor` | Fångsten går igång efter omstart; en stoppad insamlare syns inom två minuter | Ej påbörjad |
 | 3 | Livekontext: sammanslagna steg, hämtning, paket, räknare, inhägnad, `ask` med svar, dagslogg, episodsökning | Budget hålls mot riktig räknare; senaste steget alltid med; nonsensfråga ger noll kort | Ej påbörjad |
 | 4 | Konsolidering, kort, nivåer, poäng, graf, underhåll, digest, granskning | Skymt stannar EPHEMERAL; inget påstående utan källa | Ej påbörjad |
 | 5 | Överlämning: revisor, kontrakt, grindkontroll, uppmätt lästäckning | Nyckelordstext får BLOCK; påhittat citat ger FAIL | Ej påbörjad |
