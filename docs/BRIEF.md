@@ -57,7 +57,7 @@ Kort översikt över vad som ska byggas och vad varje del måste resultera i. De
 | `consolidate.py` | Gårdagen blir kunskap | Sorterar episoder i trådar, låter en modell skriva påståenden och validerar dem | Ny, fas 4 |
 | `comm_debt.py` | En otydlig överlämning stoppas | Granskar planer, bygger kontrakt, kontrollerar agentens svar | Finns; görs om i fas 5 |
 | `collectors.py` | Händelser uppstår utan handpåläggning | Fönster och git i dag; terminal, dokument och urklipp tillkommer | Görs om i fas 2 |
-| `hooks/` | Terminalen syns | PowerShell-krok som rapporterar kommando, mapp och exit-kod | Ny, fas 2 |
+| `hooks/` | Terminalen syns | PowerShell-krok som rapporterar kommando, mapp och exit-kod | Finns; prompten kräver provkörning |
 | `browser_bridge/` | Webbläsaren syns | Tillägg som skickar flikbyten med token, appnamn och inkognitoflagga | Finns; vistelsetid i fas 2 |
 | `server.py` | Andra program når motorn säkert | Lokalt HTTP-API med token | Klar; fler ändpunkter i fas 4–6 |
 | `cli.py` | Du och agenter med skal når motorn | Kommandon för intag, frågor, policy, kunskapsbas och överlämning | Finns; byggs ut per fas |

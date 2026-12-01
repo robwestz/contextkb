@@ -15,6 +15,7 @@ Insamlare anger ingen session; motorn delar in händelserna i arbetspass.
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import hashlib
 import os
 import platform
@@ -22,7 +23,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .models import ContextSourceType, EventKind, RawContextEvent, utc_now
 
@@ -48,8 +49,8 @@ INCOGNITO_TITLE_RE = re.compile(r"\b(incognito|inkognito|inprivate|private\s+bro
 CANARY_RE = re.compile(r"chrome[\s_-]*canary", re.IGNORECASE)
 
 
-def _get_windows_foreground() -> Optional[Tuple[str, str]]:
-    """Returnera (process_name, window_title) på Windows 10/11 via ctypes, eller None på andra OS."""
+def _get_windows_foreground() -> Optional[Tuple[str, str, str]]:
+    """Returnera (processnamn, fönstertitel, programmets sökväg) på Windows via ctypes, eller None på andra OS."""
     if platform.system() != "Windows":
         return None
     try:
@@ -68,23 +69,23 @@ def _get_windows_foreground() -> Optional[Tuple[str, str]]:
 
         pid = ctypes.c_ulong()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        proc_name = "unknown.exe"
+        proc_name, exe_path = "unknown.exe", ""
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
         if handle:
             try:
-                exe_buf = ctypes.create_unicode_buffer(512)
-                if psapi.GetModuleBaseNameW(handle, None, exe_buf, 512):
+                exe_buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(1024)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+                    exe_path = exe_buf.value
+                    proc_name = Path(exe_path).name.lower()
+                elif psapi.GetModuleBaseNameW(handle, None, exe_buf, 1024):
                     proc_name = exe_buf.value.lower()
-                else:
-                    size = ctypes.c_ulong(512)
-                    if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
-                        proc_name = Path(exe_buf.value).name.lower()
             finally:
                 kernel32.CloseHandle(handle)
 
-        return proc_name, title
+        return proc_name, title, exe_path
     except Exception:
         return None
 
@@ -100,11 +101,14 @@ class WindowsActiveWindowCollector:
         session_id: str = "auto",
         min_dwell_seconds: float = 1.5,
         snapshot_provider: Optional[callable] = None,
+        browser_reported: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.name = "windows_active_window"
         self.session_id = session_id
         self.min_dwell_seconds = min_dwell_seconds
         self._provider = snapshot_provider or _get_windows_foreground
+        # Sant när webbläsartillägget just rapporterat samma aktivitet. Då tiger insamlaren om webbläsaren.
+        self._browser_reported = browser_reported or (lambda: False)
         self._pending: Optional[Tuple[str, str, float]] = None
         self._last_emitted: Optional[Tuple[str, str]] = None
 
@@ -112,7 +116,8 @@ class WindowsActiveWindowCollector:
         snap = self._provider()
         if not snap:
             return []
-        proc_name, title = snap
+        proc_name, title = snap[0], snap[1]
+        exe_path = snap[2] if len(snap) > 2 else ""
         now = time.monotonic()
 
         if self._last_emitted == (proc_name, title):
@@ -132,8 +137,11 @@ class WindowsActiveWindowCollector:
         app_name, source_type = PROCESS_SOURCE_MAP.get(
             proc_name.lower(), (proc_name.replace(".exe", "").lower(), ContextSourceType.SYSTEM)
         )
-        if app_name == "chrome" and CANARY_RE.search(title):
+        # Canary känns igen på var programmet ligger ("Chrome SxS"); titeln är bara en reserv.
+        if app_name == "chrome" and ("chrome sxs" in exe_path.lower() or CANARY_RE.search(title)):
             app_name = "chrome_canary"
+        if source_type == ContextSourceType.BROWSER and self._browser_reported():
+            return []
         is_incognito = bool(INCOGNITO_TITLE_RE.search(title))
 
         return [
@@ -327,3 +335,124 @@ class GitWorkspaceCollector:
             ).strip()[:120]
         except Exception:
             return ""
+
+
+DEFAULT_DOCUMENT_PATTERNS = ("*plan*.md", "handoff*.md", "agents.md", "claude.md", "*brief*.md", "*prompt*.md")
+_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".next", "target"})
+
+
+class DocumentCollector:
+    """
+    Bevakar valda mappar efter planer och instruktioner som en agent ska läsa (``patterns``).
+
+    En ny eller ändrad fil ger en ``agent_handoff`` som pekar ut filen; pipelinen granskar då filens
+    innehåll och ger den en dom. En fil som redan fanns och inte rörts på länge noteras tyst första
+    gången, så att en ny bevakning aldrig börjar med en flod av gamla dokument.
+    """
+
+    def __init__(
+        self,
+        roots: Sequence[str | Path],
+        memory: Optional[object] = None,
+        patterns: Sequence[str] = DEFAULT_DOCUMENT_PATTERNS,
+        min_interval_seconds: float = 15.0,
+        max_depth: int = 3,
+        fresh_seconds: float = 3600.0,
+        target_actor: str = "agent:nästa",
+    ) -> None:
+        self.name = "document_watcher"
+        self.roots = [Path(r) for r in roots]
+        self.patterns = tuple(p.lower() for p in patterns)
+        self.min_interval_seconds = min_interval_seconds
+        self.max_depth = max_depth
+        self.fresh_seconds = fresh_seconds
+        self.target_actor = target_actor
+        self._memory = memory
+        self._seen: Dict[str, str] = {}
+        self._pending: Dict[str, str] = {}
+        self._last_scan: Optional[float] = None
+
+    def _known_state(self, key: str) -> Optional[str]:
+        if key in self._pending:
+            return self._pending[key]
+        if key not in self._seen and self._memory is not None:
+            stored = self._memory.get(key)
+            if stored is not None:
+                self._seen[key] = stored
+        return self._seen.get(key)
+
+    def acknowledge(self) -> None:
+        if not self._pending:
+            return
+        if self._memory is not None:
+            self._memory.set_many(dict(self._pending))
+        self._seen.update(self._pending)
+        self._pending = {}
+
+    def _files(self) -> List[Path]:
+        found: List[Path] = []
+        for root in self.roots:
+            if not root.is_dir():
+                continue
+            base_depth = len(root.resolve().parts)
+            for current, dirs, files in os.walk(root):
+                depth = len(Path(current).resolve().parts) - base_depth
+                dirs[:] = sorted(d for d in dirs if d.lower() not in _SKIP_DIRS) if depth < self.max_depth else []
+                for name in sorted(files):
+                    if any(fnmatch.fnmatch(name.lower(), pattern) for pattern in self.patterns):
+                        found.append(Path(current) / name)
+        return found
+
+    @staticmethod
+    def _workspace(path: Path) -> str:
+        current = path.parent
+        for _ in range(8):
+            if (current / ".git").exists():
+                return current.name
+            if current.parent == current:
+                break
+            current = current.parent
+        return path.parent.name
+
+    def poll(self) -> List[RawContextEvent]:
+        now = time.monotonic()
+        if self._last_scan is not None and (now - self._last_scan) < self.min_interval_seconds:
+            return []
+        self._last_scan = now
+        events: List[RawContextEvent] = []
+        for path in self._files():
+            try:
+                data = path.read_bytes()
+                modified = path.stat().st_mtime
+            except OSError:
+                continue
+            key = _digest(str(path.resolve()))
+            state = hashlib.sha1(data).hexdigest()
+            known = self._known_state(key)
+            if known == state:
+                continue
+            self._pending[key] = state
+            if known is None and (time.time() - modified) > self.fresh_seconds:
+                continue  # fanns sedan länge: noteras, men är ingen ny överlämning
+            lines = data.count(b"\n") + 1
+            verb = "Ny" if known is None else "Ändrad"
+            events.append(
+                RawContextEvent(
+                    timestamp=utc_now(),
+                    session_id="auto",
+                    source_type=ContextSourceType.DOCUMENT,
+                    kind=EventKind.AGENT_HANDOFF,
+                    app_name="document_watcher",
+                    workspace=self._workspace(path),
+                    actor="agent:okänd",
+                    content=f"{verb} plan eller instruktion: {path.name} ({lines} rader)",
+                    metadata={
+                        "audit_file": str(path.resolve()),
+                        "artifact_ref": str(path.resolve()),
+                        "artifact_lines": lines,
+                        "target_actor": self.target_actor,
+                        "written_by_other_agent": True,
+                    },
+                )
+            )
+        return events

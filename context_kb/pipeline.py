@@ -28,7 +28,9 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .comm_debt import CommunicationDebtAuditor
 from .config import ContextEngineConfig
@@ -266,6 +268,26 @@ class EntityAndSignalExtractionStep(IngestStep):
         elif evt.kind == EventKind.DOMAIN_GOAL:
             h = hashlib.sha1(evt.content[:100].lower().encode("utf-8")).hexdigest()[:8]
             entities[f"goal:{h}"] = (evt.content[:72] or "Domänmål / DoD", NodeType.DOMAIN_GOAL)
+
+        meta = evt.metadata or {}
+        # Ett repo på en annan värd än GitHub (klon i terminalen, git-insamlaren).
+        host_repo = re.match(r"^https?://([^/]+)/(.+)$", str(meta.get("repo_url") or ""))
+        if host_repo and host_repo.group(1).lower() != "github.com":
+            slug = f"{host_repo.group(1)}/{host_repo.group(2)}".rstrip("/").lower()
+            entities[f"repo:{slug}"] = (slug, NodeType.REPOSITORY)
+        # En sida du läst (vistelsetid över gränsen) och som inte är ett repo blir en egen resurs.
+        if meta.get("read") and evt.url and not any(t == NodeType.REPOSITORY for _, t in entities.values()):
+            try:
+                parts = urlsplit(evt.url)
+                locator = (parts.netloc.rsplit("@", 1)[-1] + parts.path).rstrip("/").lower()
+            except ValueError:
+                locator = ""
+            if locator:
+                entities[f"url:{locator}"] = (evt.window_title.strip() or locator, NodeType.URL_RESOURCE)
+        # Ett verktyg du använt upprepade gånger i terminalen.
+        tool = str(meta.get("tool") or "").strip().lower()
+        if tool:
+            entities[f"tool:{tool}"] = (tool, NodeType.TOOL)
 
         for tag in evt.tags:
             tc = tag.strip().lower()
@@ -564,12 +586,24 @@ class CommunicationDebtDetectorStep(IngestStep):
         if evt.kind != EventKind.AGENT_HANDOFF and not meta.get("target_actor"):
             return ctx
 
+        # En bevakad fil granskas på sitt innehåll, inte på händelsens korta beskrivning.
+        text = evt.content
+        audit_file = meta.get("audit_file")
+        artifact_ref = str(meta.get("artifact_ref", evt.url or evt.window_title or "prompt_handoff"))
+        if audit_file:
+            try:
+                text = Path(str(audit_file)).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return ctx
+            # En ny granskning av samma fil ersätter den förra, även när filen nu är godkänd.
+            ctx.store.resolve_debts_for_artifact(artifact_ref)
+
         record = ctx.auditor.audit_text(
-            evt.content,
+            text,
             workspace=evt.workspace or "global",
             source_actor=evt.actor,
             target_actor=str(meta.get("target_actor", "agent:executor")),
-            artifact_ref=str(meta.get("artifact_ref", evt.url or evt.window_title or "prompt_handoff")),
+            artifact_ref=artifact_ref,
             artifact_lines=int(meta["artifact_lines"]) if "artifact_lines" in meta else None,
             written_by_other_agent=bool(meta.get("written_by_other_agent", True)),
             expected_read_coverage=(

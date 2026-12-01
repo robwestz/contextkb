@@ -178,8 +178,9 @@ class TestIntakeCost(WriterTestCase):
             times.append((time.perf_counter() - start) * 1000)
             self.assertTrue(res.accepted and not res.errors, res.errors)
         first, last = statistics.median(times[:100]), statistics.median(times[-100:])
+        # Jämförelsen görs inom samma körning, så att testet mäter tillväxten och inte hur upptagen datorn är.
+        # Absoluta tider mäts med tools/bench_ingest.py.
         self.assertLess(last, 3 * first + 5, f"första 100: {first:.1f} ms, sista 100: {last:.1f} ms")
-        self.assertLess(last, 100, f"sista 100: {last:.1f} ms")
 
 
 if __name__ == "__main__":

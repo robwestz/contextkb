@@ -19,7 +19,10 @@ pip install -e .
 python -m context_kb init
 
 # 3. Starta lokal bevakning + HTTP-brygga (127.0.0.1:8765) för Chrome-extensionen
-python -m context_kb watch --git-root D:\repos
+python -m context_kb watch --git-root D:\repos --docs-root D:\repos
+
+# 3a. Låt terminalen synas: lägg raden nedan i din PowerShell-profil ($PROFILE)
+#     . "C:\sökväg\till\contextkb\hooks\contextkb.ps1"
 
 # 3b. Ge tillägget åtkomst: skriv ut token och klistra in den i tilläggets inställningar.
 #     Alla HTTP-anrop utom GET /health kräver 'Authorization: Bearer <token>'.

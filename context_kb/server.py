@@ -19,6 +19,8 @@ Endpoints:
   POST /policy/purge   -> Rensa retroaktivt det som blockeras, i alla lager. Med {"text": "..."}: allt som innehåller texten
   POST /kb/delete      -> Ta bort ett kort med påståenden och kanter
   POST /ingest         -> Ta emot RawContextEvent i realtid
+  POST /dwell          -> Vistelsetid på en sida: {url, seconds} (från tillägget)
+  POST /shell          -> Ett kommando från skalkroken: {command, cwd, exit_code, shell}
   POST /note           -> Egen anteckning: {kind: decision|pitfall|goal|note, text, workspace, actor, tags}
   POST /assemble       -> Montera tokenbudgeterat ContextPacket för valt läge
   GET  /kb/search?q=.. -> FTS5-sökning i kunskapsbasen
@@ -217,6 +219,18 @@ def create_http_server(
                                 "rendered_prompt": packet.render_prompt(),
                             },
                         )
+
+                    elif path == "/dwell":
+                        self._send_json(200, engine.record_dwell(str(body.get("url", "")), float(body.get("seconds", 0))))
+
+                    elif path == "/shell":
+                        results = engine.shell_command(
+                            str(body.get("command", "")),
+                            cwd=body.get("cwd"),
+                            exit_code=int(body.get("exit_code", 0) or 0),
+                            shell=str(body.get("shell", "powershell")),
+                        )
+                        self._send_json(200, {"events": [r.to_dict() for r in results]})
 
                     elif path == "/note":
                         result = engine.note(

@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from .collectors import GitWorkspaceCollector, WindowsActiveWindowCollector
+from .collectors import DocumentCollector, GitWorkspaceCollector, WindowsActiveWindowCollector
 from .config import ContextEngineConfig
 from .engine import ContextEngine
 from .models import ContextSourceType, EventKind, RawContextEvent, RuleAction
@@ -170,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--allow-remote", action="store_true", help="Tillåt bindning utanför loopback (token krävs alltid)")
     p_w.add_argument("--interval", type=float, default=1.0, help="Poll-intervall i sekunder")
     p_w.add_argument("--git-root", default=None, help="Valfri mapp att bevaka efter git-repon")
+    p_w.add_argument("--docs-root", action="append", default=[], help="Mapp att bevaka efter planer och instruktioner (kan anges flera gånger)")
 
     return p
 
@@ -358,7 +359,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             srv = create_http_server(engine, host=args.host, port=args.port, allow_remote=args.allow_remote)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
-            collectors = [WindowsActiveWindowCollector()]
+            collectors = [WindowsActiveWindowCollector(browser_reported=engine.extension_recent)]
+            if args.docs_root:
+                collectors.append(DocumentCollector(args.docs_root, memory=engine.collector_memory("document_watcher")))
             if args.git_root:
                 collectors.append(GitWorkspaceCollector(args.git_root, memory=engine.collector_memory("git_workspace")))
             print(f"ContextKB watch aktivt: HTTP http://{args.host}:{args.port} + {len(collectors)} lokala insamlare (Ctrl+C avslutar)")

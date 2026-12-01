@@ -310,7 +310,11 @@ class KnowledgeNode(BaseModel):
     @property
     def related_urls(self) -> List[str]:
         """Ett repos kanoniska adress följer av dess namn; övriga adresser är påståenden med källa."""
-        urls = [f"https://github.com/{self.title}"] if self.node_type == NodeType.REPOSITORY else []
+        urls: List[str] = []
+        if self.node_type == NodeType.REPOSITORY:
+            # "ägare/repo" ligger på GitHub; ett namn som börjar med en värd ("gitlab.com/ägare/repo") bär sin egen.
+            host_first = "." in self.title.split("/", 1)[0]
+            urls.append(f"https://{self.title}" if host_first else f"https://github.com/{self.title}")
         for claim in self.claims:
             if claim.kind == ClaimKind.URL and claim.text not in urls:
                 urls.append(claim.text)

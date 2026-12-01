@@ -396,6 +396,27 @@ class SQLiteContextKnowledgeStore:
                 [(collector, key, value, utc_now().isoformat()) for key, value in values.items()],
             )
 
+    def find_latest_event_by_url(self, url: str) -> Optional[RawContextEvent]:
+        """Senaste lagrade webbläsarhändelsen för adressen, om dess innehåll finns kvar."""
+        row = self._conn.execute(
+            "SELECT * FROM events WHERE url = ? AND source_type = 'browser' AND compacted = 0 ORDER BY timestamp DESC LIMIT 1",
+            (url,),
+        ).fetchone()
+        return self._row_to_event(row) if row else None
+
+    def update_event_metadata(self, event_id: str, metadata: Dict[str, Any]) -> None:
+        with self._transaction():
+            self._conn.execute(
+                "UPDATE events SET metadata_json = ? WHERE event_id = ?", (json.dumps(metadata, ensure_ascii=False), event_id)
+            )
+
+    def resolve_debts_for_artifact(self, artifact_ref: str) -> int:
+        """En ny granskning av samma artefakt ersätter de tidigare: äldre öppna skulder för den stängs."""
+        with self._transaction():
+            return self._conn.execute(
+                "UPDATE communication_debt SET resolved = 1 WHERE artifact_ref = ? AND resolved = 0", (artifact_ref,)
+            ).rowcount
+
     def has_event(self, event_id: str) -> bool:
         return self._conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone() is not None
 

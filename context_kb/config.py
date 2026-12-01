@@ -70,6 +70,11 @@ class ContextEngineConfig(BaseSettings):
     # Livslängd för övriga lager (docs/FORSLAG.md avsnitt 5). Brusepisoder följer raw_event_retention_days.
     episode_retention_days: int = 90
     resolved_debt_retention_days: int = 90
+    # Vistelsetid: från så här många sekunder räknas en sida som läst. Ett enskilt besök räknas högst max.
+    read_dwell_seconds: int = 180
+    max_dwell_seconds: int = 1800
+    # Ett verktyg i terminalen får ett eget kort efter så här många användningar.
+    tool_card_after_uses: int = 5
     # En session är ett sammanhängande arbetspass. Efter så här lång tystnad börjar en ny.
     session_gap_minutes: int = 30
     # Hur ofta tjänsten (watch) kör underhållet: centralitet, poäng, livslängd och minnesfiler.

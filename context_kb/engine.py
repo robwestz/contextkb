@@ -9,7 +9,9 @@ import asyncio
 import hashlib
 import os
 import secrets
+import re
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -49,6 +51,9 @@ from .store import SQLiteContextKnowledgeStore
 from .usefulness import GraphCentralityCalculator, UsefulnessScorer
 
 
+from .collectors import normalize_git_url
+
+
 class CollectorMemory:
     """En insamlares minne mellan starter, lagrat genom motorn."""
 
@@ -82,6 +87,7 @@ class ContextEngine:
         self._api_token: Optional[str] = None
         self._policy_stamp: Optional[str] = None
         self._session: Optional[tuple] = None
+        self._last_extension_event: Optional[float] = None
         self.last_purge_report: Dict[str, int] = {}
         resolved_db = db_path if db_path is not None else self.config.resolved_db_path()
         resolved_mem = memory_dir if memory_dir is not None else (
@@ -298,6 +304,139 @@ class ContextEngine:
             )
         )
 
+    def extension_recent(self, seconds: float = 10.0) -> bool:
+        """Sant om webbläsartillägget rapporterat en sida de senaste sekunderna (samma aktivitet som fönstret visar)."""
+        return self._last_extension_event is not None and (time.monotonic() - self._last_extension_event) <= seconds
+
+    def record_dwell(self, url: str, seconds: float) -> Dict[str, Any]:
+        """
+        Lägg vistelsetid på det senaste lagrade besöket på adressen. När summan passerar
+        ``read_dwell_seconds`` skapas en händelse som säger att sidan lästes; den går genom grinden
+        som allt annat och ger sidan ett eget kort (eller en iakttagelse på repots kort).
+        En adress utan lagrat besök, t.ex. en som policyn stoppat, ger ingenting.
+        """
+        seconds = max(0.0, min(float(seconds), float(self.config.max_dwell_seconds)))
+        with self.lock:
+            clean_url = self.policy.redact_url(url)[0] if self.config.redact_secrets_by_default else url
+            visit = self.store.find_latest_event_by_url(clean_url)
+            if visit is None:
+                return {"matched": False}
+            before = float(visit.metadata.get("dwell_seconds", 0) or 0)
+            total = round(before + seconds, 1)
+            visit.metadata["dwell_seconds"] = total
+            self.store.update_event_metadata(visit.event_id, visit.metadata)
+            read_event_id = None
+            threshold = self.config.read_dwell_seconds
+            if before < threshold <= total and not visit.metadata.get("read"):
+                result = self.ingest_sync(
+                    RawContextEvent(
+                        session_id="auto",
+                        source_type=ContextSourceType.BROWSER,
+                        kind=EventKind.URL_VISIT,
+                        app_name=visit.app_name,
+                        profile_name=visit.profile_name,
+                        window_title=visit.window_title,
+                        is_incognito=visit.is_incognito,
+                        url=visit.url,
+                        content=f"Läste {visit.window_title or visit.url} i {max(1, int(total // 60))} min",
+                        metadata={"read": True, "dwell_seconds": total},
+                    )
+                )
+                read_event_id = result.event_id if result.accepted else None
+            return {"matched": True, "dwell_seconds": total, "read_event_id": read_event_id}
+
+    _CLONE_RE = re.compile(r"^git\s+clone\s+\S", re.IGNORECASE)
+    _TEST_RE = re.compile(
+        r"^(?:python(?:3|\.exe)?\s+-m\s+(?:pytest|unittest)|pytest|py\.test|(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test|build)"
+        r"|cargo\s+(?:test|build)|go\s+(?:test|build)|dotnet\s+(?:test|build)|make\b|tox\b|nox\b)",
+        re.IGNORECASE,
+    )
+    # Kommandon som aldrig blir verktygskort: skalets egna och rena förflyttningar.
+    _NOT_TOOLS = frozenset({
+        "cd", "ls", "dir", "cls", "clear", "echo", "pwd", "exit", "cat", "type", "set", "mkdir", "md", "rm", "del",
+        "cp", "mv", "copy", "move", "start", "where", "which", "history", "help", "man", "ctxkb",
+    })
+
+    @staticmethod
+    def _workspace_for(cwd: Optional[str]) -> Optional[str]:
+        """Namnet på närmaste mapp uppåt som är ett git-repo, om någon."""
+        if not cwd:
+            return None
+        current = Path(cwd)
+        for _ in range(8):
+            try:
+                if (current / ".git").exists():
+                    return current.name
+            except OSError:
+                return None
+            if current.parent == current:
+                return None
+            current = current.parent
+        return None
+
+    def shell_command(
+        self,
+        command: str,
+        cwd: Optional[str] = None,
+        exit_code: int = 0,
+        shell: str = "powershell",
+    ) -> List[IngestPipelineResult]:
+        """
+        Ta emot ett kommando från skalkroken. Bara det som säger något blir en händelse:
+        en lyckad ``git clone`` (klon), ett kommando som slutar med felkod (fallgrop) och en lyckad
+        test- eller byggkörning (arbetsläge). Övriga kommandon lagras aldrig; de räknas bara, och
+        ett verktyg som använts ``tool_card_after_uses`` gånger får ett kort.
+        """
+        command = (command or "").strip()
+        if not command:
+            return []
+        workspace = self._workspace_for(cwd)
+        results: List[IngestPipelineResult] = []
+
+        def emit(kind: EventKind, content: str, **extra: Any) -> None:
+            results.append(
+                self.ingest_sync(
+                    RawContextEvent(
+                        session_id="auto",
+                        source_type=ContextSourceType.TERMINAL,
+                        kind=kind,
+                        app_name=shell,
+                        content=content[:600],
+                        **extra,
+                    )
+                )
+            )
+
+        clone_source = None
+        if self._CLONE_RE.match(command):
+            # Adressen är det första ordet som ser ut som en fjärradress; flaggor och deras värden hoppas över.
+            words = [w.strip("'\"") for w in command.split()[2:]]
+            remote = [w for w in words if "://" in w or re.match(r"^[\w.-]+@[\w.-]+:", w)]
+            local = [w for w in words if not w.startswith("-") and ("/" in w or "\\" in w)]
+            clone_source = (remote or local or [None])[0]
+        if int(exit_code) == 0 and clone_source:
+            repo_url = normalize_git_url(clone_source)
+            emit(EventKind.REPO_CLONE, f"git clone {repo_url}", url=repo_url, workspace=workspace, metadata={"repo_url": repo_url})
+        elif int(exit_code) != 0:
+            emit(EventKind.ERROR_SEEN, f"Kommandot misslyckades med kod {int(exit_code)}: {command}", workspace=workspace)
+        elif self._TEST_RE.match(command):
+            emit(EventKind.CODE_CONTEXT, f"Körde utan fel: {command}", workspace=workspace)
+
+        binary = re.split(r"[\s|;&]", command, 1)[0].strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        binary = binary[:-4] if binary.endswith(".exe") else binary
+        if re.fullmatch(r"[a-z0-9][a-z0-9._+-]{1,30}", binary or "") and binary not in self._NOT_TOOLS:
+            memory = self.collector_memory("shell")
+            key = hashlib.sha1(binary.encode("utf-8")).hexdigest()
+            uses = int(memory.get(key) or 0) + 1
+            memory.set_many({key: str(uses)})
+            if uses == self.config.tool_card_after_uses:
+                emit(
+                    EventKind.NOTE,
+                    f"Verktyget {binary} har använts {uses} gånger i terminalen",
+                    metadata={"tool": binary},
+                )
+        return results
+
     def collector_memory(self, collector: str) -> "CollectorMemory":
         """Minne mellan starter för en insamlare. Det enda en insamlare får spara, och bara genom motorn."""
         return CollectorMemory(self, collector)
@@ -322,6 +461,10 @@ class ContextEngine:
         """
         self._refresh_policy()
         self._assign_session(event)
+        if event.source_type == ContextSourceType.BROWSER and event.url:
+            # Tillägget rapporterar. Noteras oavsett om händelsen sedan godkänns, så att fönsterinsamlaren
+            # aldrig fyller i en sida som policyn just stoppat.
+            self._last_extension_event = time.monotonic()
         ctx = IngestPipelineContext(
             event=event,
             store=self.store,
